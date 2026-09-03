@@ -1,0 +1,567 @@
+import os
+import re
+import logging
+import threading
+import calendar
+import requests
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Any, Optional, Tuple
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+# ==========================================
+# GEMINI LLM CONFIGURATION
+# ==========================================
+
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+# ==========================================
+# LOCAL SHELF-LIFE DATABASE (expanded fast lookup)
+# ==========================================
+
+CATEGORY_SHELF_LIFE: Dict[str, int] = {
+    # Dairy & Alternatives
+    "milk": 7,
+    "dairy": 14,
+    "yogurt": 14,
+    "curd": 10,
+    "cheese": 30,
+    "butter": 45,
+    "cream": 10,
+    "paneer": 7,
+    "tofu": 14,
+    "soya": 30,
+    "oat milk": 14,
+    "almond milk": 14,
+    # Bakery
+    "bread": 5,
+    "bakery": 5,
+    "cake": 4,
+    "pastry": 3,
+    "tortilla": 14,
+    "bagel": 7,
+    # Meat, Poultry & Seafood
+    "meat": 3,
+    "beef": 3,
+    "pork": 3,
+    "lamb": 3,
+    "fish": 2,
+    "seafood": 2,
+    "salmon": 2,
+    "prawn": 2,
+    "shrimp": 2,
+    "chicken": 3,
+    "poultry": 3,
+    "bacon": 14,
+    "sausage": 7,
+    "ham": 7,
+    "egg": 28,
+    # Fresh Produce
+    "berry": 5,
+    "strawberry": 5,
+    "banana": 5,
+    "fruit": 7,
+    "apple": 21,
+    "citrus": 21,
+    "orange": 21,
+    "salad": 5,
+    "lettuce": 5,
+    "spinach": 5,
+    "vegetable": 7,
+    "herb": 7,
+    "mushroom": 5,
+    "potato": 60,
+    "onion": 60,
+    "garlic": 90,
+    # Beverages
+    "fresh juice": 7,
+    "juice": 30,
+    "soda": 180,
+    "soft drink": 180,
+    "beverage": 90,
+    "energy drink": 180,
+    "beer": 180,
+    "wine": 730,
+    "coffee": 180,
+    "tea": 365,
+    "water": 730,
+    # Snacks & Confectionery
+    "chips": 180,
+    "crisps": 180,
+    "snack": 180,
+    "biscuit": 180,
+    "cookie": 180,
+    "cracker": 180,
+    "popcorn": 180,
+    "chocolate": 270,
+    "candy": 365,
+    "nuts": 180,
+    "dry fruit": 180,
+    # Pantry Staples & Canned
+    "canned": 365,
+    "soup": 180,
+    "pasta": 365,
+    "noodles": 180,
+    "rice": 365,
+    "flour": 180,
+    "cereal": 180,
+    "oats": 180,
+    "sauce": 180,
+    "ketchup": 180,
+    "mustard": 365,
+    "mayo": 90,
+    "mayonnaise": 90,
+    "salad dressing": 120,
+    "jam": 365,
+    "honey": 730,
+    "oil": 365,
+    "vinegar": 730,
+    "spice": 365,
+    "pickle": 365,
+    # Frozen Items
+    "ice cream": 90,
+    "frozen": 180,
+    # Health & Personal Care
+    "medicine": 730,
+    "pharma": 730,
+    "tablet": 730,
+    "capsule": 730,
+    "vitamin": 730,
+    "supplement": 730,
+    "syrup": 365,
+    "ointment": 365,
+    "cosmetic": 365,
+    "lotion": 365,
+    "shampoo": 730,
+    "soap": 730,
+    "toothpaste": 730,
+    "sunscreen": 365,
+    # Default Fallback
+    "general food": 30,
+}
+
+# Thread-safe in-memory caches
+_cache_lock = threading.Lock()
+_llm_cache: Dict[str, Tuple[int, float]] = {}
+_barcode_cache: Dict[str, Tuple[Dict[str, Any], float]] = {}
+_CACHE_MAX_ENTRIES = 2000
+_LLM_CACHE_TTL = 86400       # 24 hours
+_BARCODE_CACHE_TTL = 86400   # 24 hours
+
+
+# ==========================================
+# GEMINI LLM SHELF LIFE LOOKUP
+# ==========================================
+
+def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int]:
+    """
+    Ask Gemini 2.5 Flash for the shelf life of a specific product.
+    Returns the number of days, or None if the lookup fails.
+    Results are cached in-memory with thread-safety and TTL.
+    """
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        logger.debug("GEMINI_API_KEY not set, skipping LLM shelf life lookup.")
+        return None
+
+    if not product_name or len(product_name.strip()) < 2:
+        return None
+
+    cache_key = f"{product_name.strip().lower()}|{category.strip().lower()}"
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    # Check cache first
+    with _cache_lock:
+        if cache_key in _llm_cache:
+            cached_days, cached_time = _llm_cache[cache_key]
+            if (now_ts - cached_time) < _LLM_CACHE_TTL:
+                logger.debug(f"Gemini cache hit for '{product_name}': {cached_days} days")
+                return cached_days
+            else:
+                del _llm_cache[cache_key]
+
+    category_hint = f" (category: {category})" if category else ""
+    prompt = (
+        f"What is the typical shelf life of \"{product_name}\"{category_hint} "
+        f"after purchase, stored under normal recommended conditions? "
+        f"Respond with ONLY a single integer representing the number of days. "
+        f"Do not include any other text, units, or explanation. "
+        f"If the product is perishable (like fresh milk), give the unopened shelf life. "
+        f"Example: 7"
+    )
+
+    try:
+        url = GEMINI_API_URL
+        response = requests.post(
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": 20,
+                },
+            },
+            timeout=8,
+        )
+
+        if response.status_code == 200:
+            data = response.json()
+            candidates = data.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                if parts:
+                    answer_text = parts[0].get("text", "").strip()
+                    match = re.search(r"(\d+)", answer_text)
+                    if match:
+                        days = int(match.group(1))
+                        if 1 <= days <= 3650:  # Sanity check: 1 day to 10 years
+                            with _cache_lock:
+                                if len(_llm_cache) >= _CACHE_MAX_ENTRIES:
+                                    _llm_cache.clear()
+                                _llm_cache[cache_key] = (days, now_ts)
+                            logger.info(f"Gemini shelf life for '{product_name}': {days} days")
+                            return days
+                        else:
+                            logger.warning(f"Gemini returned out-of-range value {days} for '{product_name}'")
+        else:
+            logger.warning(
+                f"Gemini API returned {response.status_code} for '{product_name}': "
+                f"{response.text[:200]}"
+            )
+
+    except requests.exceptions.Timeout:
+        logger.warning(f"Gemini API timed out for '{product_name}'")
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Gemini API network error for '{product_name}': {e}")
+    except Exception as e:
+        logger.error(f"Unexpected error in Gemini shelf life lookup for '{product_name}': {e}")
+
+    return None
+
+
+# ==========================================
+# BARCODE LOOKUP (Open Food Facts)
+# ==========================================
+
+def lookup_barcode(barcode: str) -> Dict[str, Any]:
+    """
+    Fetch product information from Open Food Facts API with payload optimization and caching.
+    """
+    clean_barcode = barcode.strip()
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    # Check cache first
+    with _cache_lock:
+        if clean_barcode in _barcode_cache:
+            cached_data, cached_time = _barcode_cache[clean_barcode]
+            if (now_ts - cached_time) < _BARCODE_CACHE_TTL:
+                return cached_data
+            else:
+                del _barcode_cache[clean_barcode]
+
+    url = f"https://world.openfoodfacts.org/api/v0/product/{clean_barcode}.json"
+    params = {
+        "fields": "product_name,product_name_en,brands,categories_tags,image_front_url,image_url,status"
+    }
+
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                timeout=5,
+                headers={"User-Agent": "Expirify/1.0 (contact@expirify.app)"}
+            )
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("status") == 1 and "product" in data:
+                    prod = data["product"]
+                    product_name = prod.get("product_name") or prod.get("product_name_en") or "Unknown Product"
+                    brand = prod.get("brands") or "Generic"
+
+                    categories_tags = prod.get("categories_tags")
+                    if categories_tags and len(categories_tags) > 0:
+                        category = categories_tags[0].replace("en:", "").replace("-", " ")
+                    else:
+                        category = "General Food"
+
+                    image_url = prod.get("image_front_url") or prod.get("image_url")
+                    shelf_life = estimate_shelf_life_from_text(product_name, category)
+
+                    result = {
+                        "found": True,
+                        "barcode": clean_barcode,
+                        "name": product_name,
+                        "brand": brand,
+                        "category": category.title(),
+                        "default_shelf_life_days": shelf_life,
+                        "image_url": image_url,
+                        "source": "Open Food Facts API"
+                    }
+
+                    with _cache_lock:
+                        if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
+                            _barcode_cache.clear()
+                        _barcode_cache[clean_barcode] = (result, now_ts)
+
+                    return result
+            break
+        except requests.exceptions.Timeout:
+            if attempt == 0:
+                logger.warning(f"Barcode lookup timed out for {clean_barcode}, retrying...")
+                continue
+            logger.warning(f"Barcode lookup timed out for {clean_barcode} after retry.")
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"Barcode lookup network error for {clean_barcode}: {e}")
+            break
+        except Exception as e:
+            logger.error(f"Unexpected barcode lookup error for {clean_barcode}: {e}")
+            break
+
+    # Fallback response for unlisted barcodes
+    display_barcode = clean_barcode[:8] + "..." if len(clean_barcode) > 8 else clean_barcode
+    fallback_result = {
+        "found": False,
+        "barcode": clean_barcode,
+        "name": f"Scanned Item ({display_barcode})",
+        "brand": "Custom",
+        "category": "General Food",
+        "default_shelf_life_days": 30,
+        "image_url": None,
+        "source": "Default Expirify Fallback"
+    }
+
+    with _cache_lock:
+        if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
+            _barcode_cache.clear()
+        _barcode_cache[clean_barcode] = (fallback_result, now_ts)
+
+    return fallback_result
+
+
+# ==========================================
+# SHELF LIFE ESTIMATION
+# ==========================================
+
+def estimate_shelf_life_from_text(product_name: str = "", category: str = "") -> int:
+    """
+    Determine shelf life in days using a tiered approach:
+      1. Gemini LLM for direct product-specific lookup
+      2. Local category keyword database fallback
+      3. Default 30 days fallback
+    """
+    clean_name = product_name.strip() if product_name else ""
+
+    # Tier 1: Direct product lookup via Gemini LLM
+    if clean_name:
+        gemini_days = ask_gemini_shelf_life(clean_name, category)
+        if gemini_days is not None:
+            return gemini_days
+
+    # Tier 2: Fallback to local category keyword match
+    search_str = f"{clean_name} {category}".lower()
+    for key, days in CATEGORY_SHELF_LIFE.items():
+        if key in search_str:
+            return days
+
+    # Tier 3: Default fallback
+    return 30
+
+
+# ==========================================
+# DATE CALCULATIONS
+# ==========================================
+
+def calculate_expiry_from_mfg(mfg_date_str: str, shelf_life_days: int) -> Tuple[str, str]:
+    """
+    Takes YYYY-MM-DD mfg_date and shelf life days -> returns (mfg_date, expiry_date)
+    """
+    try:
+        clean_str = mfg_date_str.strip()
+        if "-" in clean_str:
+            mfg_dt = datetime.strptime(clean_str, "%Y-%m-%d")
+        elif "/" in clean_str:
+            parts = clean_str.split("/")
+            if len(parts) == 3 and len(parts[0]) == 4:
+                mfg_dt = datetime.strptime(clean_str, "%Y/%m/%d")
+            elif len(parts) == 3:
+                mfg_dt = datetime.strptime(clean_str, "%d/%m/%Y")
+            else:
+                mfg_dt = datetime.now(timezone.utc)
+        else:
+            mfg_dt = datetime.now(timezone.utc)
+    except (ValueError, TypeError):
+        mfg_dt = datetime.now(timezone.utc)
+
+    exp_dt = mfg_dt + timedelta(days=shelf_life_days)
+    return mfg_dt.strftime("%Y-%m-%d"), exp_dt.strftime("%Y-%m-%d")
+
+
+# ==========================================
+# OCR DATE EXTRACTION
+# ==========================================
+
+_MONTH_NAMES = {
+    "JAN": 1, "JANUARY": 1,
+    "FEB": 2, "FEBRUARY": 2,
+    "MAR": 3, "MARCH": 3,
+    "APR": 4, "APRIL": 4,
+    "MAY": 5,
+    "JUN": 6, "JUNE": 6,
+    "JUL": 7, "JULY": 7,
+    "AUG": 8, "AUGUST": 8,
+    "SEP": 9, "SEPTEMBER": 9, "SEPT": 9,
+    "OCT": 10, "OCTOBER": 10,
+    "NOV": 11, "NOVEMBER": 11,
+    "DEC": 12, "DECEMBER": 12,
+}
+
+_OCR_DATE_REGEX = re.compile(
+    r'(\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}'                 # 2026-09-01
+    r'|\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}'               # 01/09/2026 or 01.09.26
+    r'|\d{1,2}[-\s](?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[-\s]\d{2,4}'  # 01 SEP 2026
+    r'|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[-\s]\d{1,2}[,\s]+(?:\d{4}|\d{2})'  # SEP 01, 2026
+    r'|\d{1,2}[-/\.]\d{2,4}'                            # 09/2026 or 09/26 (Month/Year)
+    r'|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[-\s]+(?:\d{4}|\d{2}))',  # SEP 2026
+    re.IGNORECASE
+)
+
+
+def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extracts MFG date and EXP date from raw OCR text using robust regex and month name recognition.
+    """
+    if not raw_text:
+        return None, None
+
+    text = raw_text.strip()
+    mfg_date = None
+    exp_date = None
+
+    # Search EXP / BEST BEFORE keyword lines
+    exp_match = re.search(
+        r'(?:EXP|EXPIRE|EXPIRY|BEST BEFORE|USE BY|B\.NO|BB|B/B)[\s:]*([^\n\r,]+)',
+        text,
+        re.IGNORECASE
+    )
+    if exp_match:
+        matched_chunk = exp_match.group(1)
+        sub_date = _OCR_DATE_REGEX.search(matched_chunk)
+        if sub_date:
+            exp_date = format_matched_date(sub_date.group(0), is_expiry=True)
+
+    # Search MFG / PACKED keyword lines
+    mfg_match = re.search(
+        r'(?:MFG|MANUFACTURED|PACKED|PKD|MDF|PROD)[\s:]*([^\n\r,]+)',
+        text,
+        re.IGNORECASE
+    )
+    if mfg_match:
+        matched_chunk = mfg_match.group(1)
+        sub_date = _OCR_DATE_REGEX.search(matched_chunk)
+        if sub_date:
+            mfg_date = format_matched_date(sub_date.group(0), is_expiry=False)
+
+    # Fallback: Find any standalone dates if keywords missing
+    if not exp_date and not mfg_date:
+        all_dates = _OCR_DATE_REGEX.findall(text)
+        if len(all_dates) >= 2:
+            mfg_date = format_matched_date(all_dates[0], is_expiry=False)
+            exp_date = format_matched_date(all_dates[1], is_expiry=True)
+        elif len(all_dates) == 1:
+            exp_date = format_matched_date(all_dates[0], is_expiry=True)
+
+    return mfg_date, exp_date
+
+
+def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
+    """
+    Normalizes a date string to a validated YYYY-MM-DD calendar date.
+    Handles numeric, month names, and Month-Year packaging formats.
+    """
+    clean_str = date_str.strip().upper()
+
+    # 1. Check for Month Name formats (e.g. 01 SEP 2026, SEP 2026, SEP 01 2026)
+    for m_name, m_num in _MONTH_NAMES.items():
+        if m_name in clean_str:
+            numbers = [int(n) for n in re.findall(r'\d+', clean_str)]
+            if len(numbers) == 2:
+                day_or_year_1, year_or_day_2 = numbers[0], numbers[1]
+                if day_or_year_1 > 31:
+                    year = day_or_year_1
+                    day = year_or_day_2
+                elif year_or_day_2 > 31:
+                    year = year_or_day_2
+                    day = day_or_year_1
+                else:
+                    year = 2000 + year_or_day_2 if year_or_day_2 < 100 else year_or_day_2
+                    day = day_or_year_1
+
+                if year < 100:
+                    year += 2000
+
+                try:
+                    dt = datetime(year, m_num, min(max(day, 1), 31))
+                    return dt.strftime("%Y-%m-%d")
+                except ValueError:
+                    pass
+            elif len(numbers) == 1:
+                # Month-Year format: SEP 2026
+                year = numbers[0]
+                if year < 100:
+                    year += 2000
+                day = calendar.monthrange(year, m_num)[1] if is_expiry else 1
+                try:
+                    return datetime(year, m_num, day).strftime("%Y-%m-%d")
+                except ValueError:
+                    pass
+
+    # 2. Check for numeric formats
+    sep = '/' if '/' in clean_str else ('.' if '.' in clean_str else ('-' if '-' in clean_str else ' '))
+    parts = [p.strip() for p in re.split(r'[/.\-\s]', clean_str) if p.strip().isdigit()]
+
+    try:
+        if len(parts) == 3:
+            p1, p2, p3 = int(parts[0]), int(parts[1]), int(parts[2])
+            if p1 > 1000:  # YYYY-MM-DD
+                year, month, day = p1, p2, p3
+            else:  # DD-MM-YYYY or MM-DD-YYYY
+                year = p3 if p3 > 100 else (2000 + p3)
+                if p2 <= 12 and p1 <= 31:
+                    month, day = p2, p1
+                elif p1 <= 12 and p2 <= 31:
+                    month, day = p1, p2
+                else:
+                    month, day = min(p2, 12), min(p1, 28)
+
+            dt = datetime(year, max(1, min(month, 12)), max(1, min(day, 31)))
+            return dt.strftime("%Y-%m-%d")
+
+        elif len(parts) == 2:
+            # Month/Year: e.g. 09/2026 or 09/26
+            p1, p2 = int(parts[0]), int(parts[1])
+            if p1 <= 12:
+                month = p1
+                year = p2 if p2 > 100 else (2000 + p2)
+            else:
+                month = p2
+                year = p1 if p1 > 100 else (2000 + p1)
+
+            month = max(1, min(month, 12))
+            day = calendar.monthrange(year, month)[1] if is_expiry else 1
+            dt = datetime(year, month, day)
+            return dt.strftime("%Y-%m-%d")
+
+    except (ValueError, TypeError):
+        pass
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
