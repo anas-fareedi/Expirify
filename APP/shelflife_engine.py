@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 # GEMINI LLM CONFIGURATION
 # ==========================================
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+GEMINI_MODEL = GEMINI_MODELS[0]
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 # ==========================================
@@ -194,55 +195,60 @@ def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int
         f"Example: 7"
     )
 
-    try:
-        url = GEMINI_API_URL
-        response = requests.post(
-            url,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "maxOutputTokens": 20,
+    for model_name in GEMINI_MODELS:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            response = requests.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
                 },
-            },
-            timeout=8,
-        )
-
-        if response.status_code == 200:
-            data = response.json()
-            candidates = data.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                if parts:
-                    answer_text = parts[0].get("text", "").strip()
-                    match = re.search(r"(\d+)", answer_text)
-                    if match:
-                        days = int(match.group(1))
-                        if 1 <= days <= 3650:  # Sanity check: 1 day to 10 years
-                            with _cache_lock:
-                                if len(_llm_cache) >= _CACHE_MAX_ENTRIES:
-                                    _llm_cache.clear()
-                                _llm_cache[cache_key] = (days, now_ts)
-                            logger.info(f"Gemini shelf life for '{product_name}': {days} days")
-                            return days
-                        else:
-                            logger.warning(f"Gemini returned out-of-range value {days} for '{product_name}'")
-        else:
-            logger.warning(
-                f"Gemini API returned {response.status_code} for '{product_name}': "
-                f"{response.text[:200]}"
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "maxOutputTokens": 20,
+                    },
+                },
+                timeout=6,
             )
 
-    except requests.exceptions.Timeout:
-        logger.warning(f"Gemini API timed out for '{product_name}'")
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"Gemini API network error for '{product_name}': {e}")
-    except Exception as e:
-        logger.error(f"Unexpected error in Gemini shelf life lookup for '{product_name}': {e}")
+            if response.status_code == 200:
+                data = response.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    if parts:
+                        answer_text = parts[0].get("text", "").strip()
+                        match = re.search(r"(\d+)", answer_text)
+                        if match:
+                            days = int(match.group(1))
+                            if 1 <= days <= 3650:  # Sanity check: 1 day to 10 years
+                                with _cache_lock:
+                                    if len(_llm_cache) >= _CACHE_MAX_ENTRIES:
+                                        _llm_cache.clear()
+                                    _llm_cache[cache_key] = (days, now_ts)
+                                logger.info(f"Gemini ({model_name}) shelf life for '{product_name}': {days} days")
+                                return days
+                            else:
+                                logger.warning(f"Gemini returned out-of-range value {days} for '{product_name}'")
+            elif response.status_code in (404, 400):
+                logger.debug(f"Gemini model '{model_name}' returned {response.status_code}, trying next model...")
+                continue
+            else:
+                logger.warning(
+                    f"Gemini API returned {response.status_code} for '{product_name}': "
+                    f"{response.text[:200]}"
+                )
+
+        except requests.exceptions.Timeout:
+            logger.warning(f"Gemini API timed out on model '{model_name}' for '{product_name}'")
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"Gemini API network error on model '{model_name}' for '{product_name}': {e}")
+        except Exception as e:
+            logger.error(f"Unexpected error in Gemini shelf life lookup for '{product_name}': {e}")
+            break
 
     return None
 
@@ -254,8 +260,22 @@ def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int
 def lookup_barcode(barcode: str) -> Dict[str, Any]:
     """
     Fetch product information from Open Food Facts API with payload optimization and caching.
+    Ensures name and brand are None when product is not found so frontends do not overwrite user input.
     """
-    clean_barcode = barcode.strip()
+    # Sanitize barcode: remove non-alphanumerics, spaces, hyphens
+    clean_barcode = re.sub(r"[^A-Za-z0-9]", "", str(barcode).strip()) if barcode else ""
+    if not clean_barcode:
+        return {
+            "found": False,
+            "barcode": barcode or "",
+            "name": None,
+            "brand": None,
+            "category": "General Food",
+            "default_shelf_life_days": 30,
+            "image_url": None,
+            "source": "Invalid Barcode",
+        }
+
     now_ts = datetime.now(timezone.utc).timestamp()
 
     # Check cache first
@@ -269,7 +289,7 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
 
     url = f"https://world.openfoodfacts.org/api/v0/product/{clean_barcode}.json"
     params = {
-        "fields": "product_name,product_name_en,brands,categories_tags,image_front_url,image_url,status"
+        "fields": "product_name,product_name_en,generic_name,generic_name_en,brands,brand_owner,categories_tags,image_front_url,image_url,status"
     }
 
     for attempt in range(2):
@@ -277,15 +297,25 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
             response = requests.get(
                 url,
                 params=params,
-                timeout=5,
+                timeout=3.5,
                 headers={"User-Agent": "Expirify/1.0 (contact@expirify.app)"}
             )
             if response.status_code == 200:
                 data = response.json()
                 if data.get("status") == 1 and "product" in data:
                     prod = data["product"]
-                    product_name = prod.get("product_name") or prod.get("product_name_en") or "Unknown Product"
-                    brand = prod.get("brands") or "Generic"
+                    product_name = (
+                        prod.get("product_name")
+                        or prod.get("product_name_en")
+                        or prod.get("generic_name")
+                        or prod.get("generic_name_en")
+                    )
+                    if product_name:
+                        product_name = product_name.strip()
+
+                    brand = prod.get("brands") or prod.get("brand_owner") or None
+                    if brand:
+                        brand = brand.split(",")[0].strip()
 
                     categories_tags = prod.get("categories_tags")
                     if categories_tags and len(categories_tags) > 0:
@@ -294,12 +324,12 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
                         category = "General Food"
 
                     image_url = prod.get("image_front_url") or prod.get("image_url")
-                    shelf_life = estimate_shelf_life_from_text(product_name, category)
+                    shelf_life = estimate_shelf_life_from_text(product_name or "", category)
 
                     result = {
                         "found": True,
                         "barcode": clean_barcode,
-                        "name": product_name,
+                        "name": product_name or "Scanned Product",
                         "brand": brand,
                         "category": category.title(),
                         "default_shelf_life_days": shelf_life,
@@ -316,7 +346,7 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
             break
         except requests.exceptions.Timeout:
             if attempt == 0:
-                logger.warning(f"Barcode lookup timed out for {clean_barcode}, retrying...")
+                logger.warning(f"Barcode lookup timed out for {clean_barcode}, retrying once...")
                 continue
             logger.warning(f"Barcode lookup timed out for {clean_barcode} after retry.")
         except requests.exceptions.RequestException as e:
@@ -326,13 +356,12 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
             logger.error(f"Unexpected barcode lookup error for {clean_barcode}: {e}")
             break
 
-    # Fallback response for unlisted barcodes
-    display_barcode = clean_barcode[:8] + "..." if len(clean_barcode) > 8 else clean_barcode
+    # Fallback response for unlisted barcodes — name is None so frontend does not overwrite user input
     fallback_result = {
         "found": False,
         "barcode": clean_barcode,
-        "name": f"Scanned Item ({display_barcode})",
-        "brand": "Custom",
+        "name": None,
+        "brand": None,
         "category": "General Food",
         "default_shelf_life_days": 30,
         "image_url": None,

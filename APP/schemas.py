@@ -407,12 +407,19 @@ class ImageScanResponse(BaseModel):
     success: bool
     raw_text: Optional[str] = None
     product_name: Optional[str] = None
+    barcode: Optional[str] = None
     mfg_date: Optional[str] = None
     expiry_date: Optional[str] = None
     category: Optional[str] = None
     estimated_shelf_life_days: Optional[int] = None
     confidence: str = "low"  # low, medium, high
     error: Optional[str] = None
+
+
+class ImageScanBase64Request(BaseModel):
+    """Payload for uploading a base64 encoded image (e.g. from camera canvas or data URL)."""
+    image_base64: str = Field(..., description="Base64 encoded image string, with or without data URL prefix")
+    mime_type: Optional[str] = Field("image/jpeg", description="MIME type of the image if known")
 
 
 # ==========================================

@@ -121,14 +121,15 @@ def _check_window(
     if not list_ids:
         return []
 
-    # Step 3: Fetch list names
+    # Step 3: Fetch list names and owner_ids
     lists_response = (
         supabase.table("lists")
-        .select("id, name")
+        .select("id, name, owner_id")
         .in_("id", list_ids)
         .execute()
     )
     list_name_map = {lst["id"]: lst["name"] for lst in lists_response.data}
+    list_owner_map = {lst["id"]: lst["owner_id"] for lst in lists_response.data if lst.get("owner_id")}
 
     # Step 4: Fetch all members of these lists
     members_response = (
@@ -138,14 +139,18 @@ def _check_window(
         .execute()
     )
 
-    # Build list_id -> [user_ids] mapping
+    # Build list_id -> [user_ids] mapping (ensure both owner and members receive alerts)
     list_members_map: Dict[str, List[str]] = {}
+    for lid, owner_id in list_owner_map.items():
+        list_members_map[lid] = [owner_id]
+
     for member in members_response.data:
         lid = member["list_id"]
         uid = member["user_id"]
         if lid not in list_members_map:
             list_members_map[lid] = []
-        list_members_map[lid].append(uid)
+        if uid not in list_members_map[lid]:
+            list_members_map[lid].append(uid)
 
     # Step 5: Check for existing notifications today to avoid duplicates
     existing = _get_existing_notifications_today(supabase, target_date_str)

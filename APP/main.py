@@ -3,6 +3,8 @@ import random
 import string
 import logging
 import time
+import base64
+import re
 import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -28,7 +30,7 @@ from .schemas import (
     BarcodeScanRequest, BarcodeScanResponse,
     ShelfLifeRequest, ShelfLifeResponse,
     ExtractLabelRequest, ExtractLabelResponse,
-    ImageScanResponse,
+    ImageScanResponse, ImageScanBase64Request,
     NotificationOut, NotificationUnreadCount, CronJobSummary,
 )
 from .auth import (
@@ -53,10 +55,18 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan: run startup tasks before serving, cleanup on shutdown."""
-    # Startup
-    Base.metadata.create_all(bind=engine)
-    if not verify_db_connection():
-        logger.error("Failed to connect to database at startup!")
+    # Startup: safely initialize database schema
+    try:
+        Base.metadata.create_all(bind=engine)
+        if not verify_db_connection():
+            logger.warning("Database connection check failed at startup. Will retry on incoming requests.")
+        else:
+            logger.info("Database tables and connection verified successfully.")
+    except Exception as e:
+        logger.error(
+            f"Database initialization warning at startup: {e}. "
+            f"Note: On Render, ensure you use the Supabase IPv4 Pooler connection string (aws-0-*.pooler.supabase.com)."
+        )
 
     # Start APScheduler for daily expiry notifications
     scheduler = None
@@ -115,23 +125,35 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 
 # ==========================================
-# CORS CONFIGURATION
+# CORS CONFIGURATION (Lovable, Vercel, Localhost & Cloud Friendly)
 # ==========================================
 
 _allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "*")
+_origin_regex = (
+    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    r"|^https://.*\.lovableproject\.com$"
+    r"|^https://.*\.lovable\.app$"
+    r"|^https://.*\.lovable\.dev$"
+    r"|^https://.*\.vercel\.app$"
+    r"|^https://.*\.onrender\.com$"
+)
+
 if _allowed_origins_raw.strip() == "*":
-    _allowed_origins = ["*"]
-    _allow_credentials = False  # Cannot use credentials with wildcard origin
+    # When wildcard is requested, allow any origin with credentials via regex match
+    _cors_origins = []
+    _cors_origin_regex = _origin_regex + r"|.*"
 else:
-    _allowed_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()]
-    _allow_credentials = True
+    _cors_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()]
+    _cors_origin_regex = _origin_regex
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_allowed_origins,
-    allow_credentials=_allow_credentials,
+    allow_origins=_cors_origins,
+    allow_origin_regex=_cors_origin_regex,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Process-Time", "Content-Range"],
 )
 
 
@@ -340,9 +362,15 @@ def root():
     }
 
 
-@app.get("/health")
+@app.get("/health", tags=["Health"])
+@app.get("/api/health", tags=["Health"])
 def health():
-    return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+    db_ok = verify_db_connection()
+    return {
+        "status": "healthy" if db_ok else "degraded",
+        "database": "connected" if db_ok else "disconnected",
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
 
 
 # ==========================================
@@ -718,6 +746,7 @@ def leave_group(group_id: int, current_user: User = Depends(get_current_user), d
 
 @app.post("/products/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.post("/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
+@app.post("/api/v1/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
 def scan_barcode_endpoint(payload: BarcodeScanRequest):
     barcode = payload.barcode.strip()
     info = lookup_barcode(barcode)
@@ -728,7 +757,7 @@ def scan_barcode_endpoint(payload: BarcodeScanRequest):
     return BarcodeScanResponse(
         found=info["found"],
         barcode=barcode,
-        name=info["name"],
+        name=info.get("name"),
         brand=info.get("brand"),
         category=info.get("category", "General Food"),
         default_shelf_life_days=info["default_shelf_life_days"],
@@ -736,6 +765,21 @@ def scan_barcode_endpoint(payload: BarcodeScanRequest):
         image_url=info.get("image_url"),
         source=info["source"]
     )
+
+
+@app.get("/products/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
+@app.get("/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
+@app.get("/api/v1/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
+def scan_barcode_get_by_path(barcode: str):
+    """Direct URL lookup for barcode (e.g. GET /products/scan-barcode/5449000000996)."""
+    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode))
+
+
+@app.get("/products/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
+@app.get("/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
+def scan_barcode_get_by_query(barcode: str = Query(..., description="Barcode number to scan")):
+    """Query parameter lookup for barcode (e.g. GET /products/scan-barcode?barcode=5449000000996)."""
+    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode))
 
 
 @app.post("/products/estimate-expiry", response_model=ShelfLifeResponse, tags=["Scanner"])
@@ -1022,34 +1066,20 @@ def delete_product(product_id: int, current_user: User = Depends(get_current_use
 # IMAGE OCR SCANNING ENDPOINT (Supabase JWT)
 # ==========================================
 
-@app.post("/api/v1/scan", response_model=ImageScanResponse, tags=["Scanner V1"])
-async def scan_image_label(
-    image: UploadFile = File(...),
-    user_id: Optional[str] = Depends(get_optional_supabase_user),
-):
-    """
-    Upload a product label image for OCR scanning.
+def _validate_image_format(content_type: str, filename: str) -> bool:
+    """Validate image MIME type or file extension (supports mobile camera uploads)."""
+    ct = (content_type or "").lower().strip()
+    fn = (filename or "").lower().strip()
+    valid_exts = [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".heic", ".heif"]
+    if any(fn.endswith(ext) for ext in valid_exts):
+        return True
+    if ct in ACCEPTED_IMAGE_TYPES or ct in ("image/jpg", "image/pjpeg", "image/heic", "image/heif"):
+        return True
+    return False
 
-    Pipeline:
-    1. Validate image type and size
-    2. Extract text via Google Cloud Vision
-    3. Parse MFG/EXP dates from OCR text
-    4. Estimate product name and shelf life
-    5. Return structured result
 
-    Auth: Optional — works without login, but user_id is logged if provided.
-    """
-    # Validate content type
-    content_type = image.content_type or ""
-    if content_type not in ACCEPTED_IMAGE_TYPES:
-        return ImageScanResponse(
-            success=False,
-            error=f"Unsupported image type: {content_type}. "
-                  f"Accepted: JPEG, PNG, WebP, BMP, GIF, TIFF."
-        )
-
-    # Read and validate size
-    image_bytes = await image.read()
+def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> ImageScanResponse:
+    """Core image OCR pipeline: text extraction, date parsing, and shelf life estimation."""
     if len(image_bytes) > MAX_IMAGE_SIZE_BYTES:
         return ImageScanResponse(
             success=False,
@@ -1074,12 +1104,29 @@ async def scan_image_label(
     # Step 3: Extract product name heuristically
     product_name = extract_product_name_from_ocr(raw_text)
 
+    # Step 3b: Detect barcode from label text if visible
+    detected_barcode = None
+    barcode_candidates = re.findall(r"\b(\d{8}|\d{12,14})\b", raw_text)
+    for cand in barcode_candidates:
+        if cand.startswith("202") and len(cand) == 8:
+            continue  # Ignore YYYYMMDD dates
+        detected_barcode = cand
+        break
+
     # Step 4: Estimate shelf life and calculate missing expiry
     shelf_life_days = None
     category = None
-    if product_name:
+
+    if detected_barcode:
+        b_info = lookup_barcode(detected_barcode)
+        if b_info.get("found"):
+            product_name = product_name or b_info.get("name")
+            category = b_info.get("category")
+            if b_info.get("default_shelf_life_days"):
+                shelf_life_days = b_info["default_shelf_life_days"]
+
+    if product_name and not shelf_life_days:
         shelf_life_days = estimate_shelf_life_from_text(product_name)
-        # Try to infer category from shelf life lookup
         from .shelflife_engine import CATEGORY_SHELF_LIFE
         search_str = product_name.lower()
         for key in CATEGORY_SHELF_LIFE:
@@ -1094,7 +1141,7 @@ async def scan_image_label(
     confidence = "low"
     if exp_date and mfg_date:
         confidence = "high"
-    elif exp_date or mfg_date:
+    elif exp_date or mfg_date or detected_barcode:
         confidence = "medium"
 
     if user_id:
@@ -1104,12 +1151,57 @@ async def scan_image_label(
         success=True,
         raw_text=raw_text[:2000],  # Truncate very long OCR output
         product_name=product_name,
+        barcode=detected_barcode,
         mfg_date=mfg_date,
         expiry_date=exp_date,
         category=category,
         estimated_shelf_life_days=shelf_life_days,
         confidence=confidence,
     )
+
+
+@app.post("/api/v1/scan", response_model=ImageScanResponse, tags=["Scanner V1"])
+@app.post("/products/scan-image", response_model=ImageScanResponse, tags=["Scanner V1"])
+async def scan_image_label(
+    image: UploadFile = File(...),
+    user_id: Optional[str] = Depends(get_optional_supabase_user),
+):
+    """
+    Upload a product label image for OCR scanning (multipart/form-data).
+    Extracts text via Google Cloud Vision / Gemini Multimodal, detects MFG/EXP dates,
+    and returns structured product information.
+    """
+    if not _validate_image_format(image.content_type or "", image.filename or ""):
+        return ImageScanResponse(
+            success=False,
+            error=f"Unsupported image type: {image.content_type or 'unknown'}. "
+                  f"Accepted: JPEG, PNG, WebP, BMP, GIF, TIFF, HEIC."
+        )
+
+    image_bytes = await image.read()
+    return _process_image_ocr(image_bytes, user_id=user_id)
+
+
+@app.post("/api/v1/scan-base64", response_model=ImageScanResponse, tags=["Scanner V1"])
+@app.post("/products/scan-image-base64", response_model=ImageScanResponse, tags=["Scanner V1"])
+def scan_image_label_base64(
+    payload: ImageScanBase64Request,
+    user_id: Optional[str] = Depends(get_optional_supabase_user),
+):
+    """
+    Upload a product label image as base64 string (JSON body).
+    Useful for direct camera canvas captures from React / Lovable frontend.
+    """
+    raw_b64 = payload.image_base64.strip()
+    if "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+
+    try:
+        image_bytes = base64.b64decode(raw_b64)
+    except Exception:
+        return ImageScanResponse(success=False, error="Invalid base64 image data.")
+
+    return _process_image_ocr(image_bytes, user_id=user_id)
 
 
 # ==========================================

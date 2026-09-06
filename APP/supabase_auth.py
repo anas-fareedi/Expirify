@@ -30,46 +30,62 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 
 def _decode_supabase_jwt(token: str) -> dict:
     """
-    Decode and verify a Supabase JWT using the project's JWT secret.
-    Returns the full payload dict on success.
+    Decode and verify a Supabase JWT.
+    1. Attempts zero-latency local verification using SUPABASE_JWT_SECRET.
+    2. Falls back to Supabase auth.get_user() via Admin Client if local verification
+       fails or secret is unconfigured (handles asymmetric keys / rotated secrets).
+    Returns the payload dict with 'sub' on success.
     Raises HTTPException on failure.
     """
+    # 1. Try local verification if SUPABASE_JWT_SECRET is configured
+    if SUPABASE_JWT_SECRET:
+        try:
+            import jwt as pyjwt
+
+            payload = pyjwt.decode(
+                token,
+                SUPABASE_JWT_SECRET,
+                algorithms=["HS256"],
+                audience="authenticated",
+            )
+            return payload
+
+        except pyjwt.ExpiredSignatureError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired. Please log in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        except pyjwt.InvalidAudienceError:
+            logger.debug("Token audience mismatch in local check, checking via Supabase API...")
+        except pyjwt.PyJWTError as e:
+            logger.debug(f"Local Supabase JWT decode failed ({e}), attempting API verification...")
+
+    # 2. Fallback: Verify directly via Supabase Auth API
+    from .supabase_client import get_supabase_admin_client
+    supabase = get_supabase_admin_client()
+    if supabase:
+        try:
+            user_response = supabase.auth.get_user(token)
+            if user_response and user_response.user:
+                return {
+                    "sub": str(user_response.user.id),
+                    "email": getattr(user_response.user, "email", None),
+                }
+        except Exception as api_err:
+            logger.debug(f"Supabase API token verification failed: {api_err}")
+
     if not SUPABASE_JWT_SECRET:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase JWT authentication is not configured on this server.",
         )
 
-    try:
-        import jwt as pyjwt
-
-        payload = pyjwt.decode(
-            token,
-            SUPABASE_JWT_SECRET,
-            algorithms=["HS256"],
-            audience="authenticated",
-        )
-        return payload
-
-    except pyjwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token has expired. Please log in again.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except pyjwt.InvalidAudienceError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token audience.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except pyjwt.PyJWTError as e:
-        logger.debug(f"Supabase JWT decode error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or malformed authentication token.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def get_supabase_user(
