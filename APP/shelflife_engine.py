@@ -211,7 +211,7 @@ def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int
                         "maxOutputTokens": 20,
                     },
                 },
-                timeout=6,
+                timeout=2.5,
             )
 
             if response.status_code == 200:
@@ -292,12 +292,12 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
         "fields": "product_name,product_name_en,generic_name,generic_name_en,brands,brand_owner,categories_tags,image_front_url,image_url,status"
     }
 
-    for attempt in range(2):
+    for attempt in range(1):
         try:
             response = requests.get(
                 url,
                 params=params,
-                timeout=3.5,
+                timeout=2.5,
                 headers={"User-Agent": "Expirify/1.0 (contact@expirify.app)"}
             )
             if response.status_code == 200:
@@ -345,10 +345,8 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
                     return result
             break
         except requests.exceptions.Timeout:
-            if attempt == 0:
-                logger.warning(f"Barcode lookup timed out for {clean_barcode}, retrying once...")
-                continue
-            logger.warning(f"Barcode lookup timed out for {clean_barcode} after retry.")
+            logger.warning(f"Barcode lookup timed out for {clean_barcode}")
+            break
         except requests.exceptions.RequestException as e:
             logger.warning(f"Barcode lookup network error for {clean_barcode}: {e}")
             break
@@ -383,23 +381,23 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
 def estimate_shelf_life_from_text(product_name: str = "", category: str = "") -> int:
     """
     Determine shelf life in days using a tiered approach:
-      1. Gemini LLM for direct product-specific lookup
-      2. Local category keyword database fallback
+      1. Fast local category keyword database lookup (0ms)
+      2. Gemini LLM for specific product lookup
       3. Default 30 days fallback
     """
     clean_name = product_name.strip() if product_name else ""
 
-    # Tier 1: Direct product lookup via Gemini LLM
-    if clean_name:
-        gemini_days = ask_gemini_shelf_life(clean_name, category)
-        if gemini_days is not None:
-            return gemini_days
-
-    # Tier 2: Fallback to local category keyword match
+    # Tier 1: Fast local category keyword match (instant, offline)
     search_str = f"{clean_name} {category}".lower()
     for key, days in CATEGORY_SHELF_LIFE.items():
         if key in search_str:
             return days
+
+    # Tier 2: LLM lookup via Gemini if product name is specific and not matched locally
+    if clean_name:
+        gemini_days = ask_gemini_shelf_life(clean_name, category)
+        if gemini_days is not None:
+            return gemini_days
 
     # Tier 3: Default fallback
     return 30
@@ -411,7 +409,7 @@ def estimate_shelf_life_from_text(product_name: str = "", category: str = "") ->
 
 def calculate_expiry_from_mfg(mfg_date_str: str, shelf_life_days: int) -> Tuple[str, str]:
     """
-    Takes YYYY-MM-DD mfg_date and shelf life days -> returns (mfg_date, expiry_date)
+    Takes YYYY-MM-DD or DD/MM/YYYY or DD.MM.YYYY mfg_date and shelf life days -> returns (mfg_date, expiry_date)
     """
     try:
         clean_str = mfg_date_str.strip()
@@ -423,6 +421,14 @@ def calculate_expiry_from_mfg(mfg_date_str: str, shelf_life_days: int) -> Tuple[
                 mfg_dt = datetime.strptime(clean_str, "%Y/%m/%d")
             elif len(parts) == 3:
                 mfg_dt = datetime.strptime(clean_str, "%d/%m/%Y")
+            else:
+                mfg_dt = datetime.now(timezone.utc)
+        elif "." in clean_str:
+            parts = clean_str.split(".")
+            if len(parts) == 3 and len(parts[0]) == 4:
+                mfg_dt = datetime.strptime(clean_str, "%Y.%m.%d")
+            elif len(parts) == 3:
+                mfg_dt = datetime.strptime(clean_str, "%d.%m.%Y")
             else:
                 mfg_dt = datetime.now(timezone.utc)
         else:
@@ -475,9 +481,9 @@ def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
     mfg_date = None
     exp_date = None
 
-    # Search EXP / BEST BEFORE keyword lines
+    # Search EXP / BEST BEFORE keyword lines (exclude B.NO / batch numbers)
     exp_match = re.search(
-        r'(?:EXP|EXPIRE|EXPIRY|BEST BEFORE|USE BY|B\.NO|BB|B/B)[\s:]*([^\n\r,]+)',
+        r'(?:EXPIRY|EXPIRES|EXPIRE|EXP|BEST BEFORE|USE BY|USE BEFORE|BB|B/B)[\s:]*([^\n\r,]+)',
         text,
         re.IGNORECASE
     )
@@ -514,7 +520,7 @@ def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
 def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
     """
     Normalizes a date string to a validated YYYY-MM-DD calendar date.
-    Handles numeric, month names, and Month-Year packaging formats.
+    Handles numeric, month names, and Month-Year packaging formats with safe day clamping.
     """
     clean_str = date_str.strip().upper()
 
@@ -538,7 +544,9 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
                     year += 2000
 
                 try:
-                    dt = datetime(year, m_num, min(max(day, 1), 31))
+                    max_days = calendar.monthrange(year, m_num)[1]
+                    day = max(1, min(day, max_days))
+                    dt = datetime(year, m_num, day)
                     return dt.strftime("%Y-%m-%d")
                 except ValueError:
                     pass
@@ -554,7 +562,6 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
                     pass
 
     # 2. Check for numeric formats
-    sep = '/' if '/' in clean_str else ('.' if '.' in clean_str else ('-' if '-' in clean_str else ' '))
     parts = [p.strip() for p in re.split(r'[/.\-\s]', clean_str) if p.strip().isdigit()]
 
     try:
@@ -571,7 +578,10 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
                 else:
                     month, day = min(p2, 12), min(p1, 28)
 
-            dt = datetime(year, max(1, min(month, 12)), max(1, min(day, 31)))
+            month = max(1, min(month, 12))
+            max_days = calendar.monthrange(year, month)[1]
+            day = max(1, min(day, max_days))
+            dt = datetime(year, month, day)
             return dt.strftime("%Y-%m-%d")
 
         elif len(parts) == 2:

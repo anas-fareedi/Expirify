@@ -72,6 +72,23 @@ def test_calculate_expiry_from_mfg():
     assert mfg == "2026-09-01"
     assert exp == "2026-09-11"
 
+    # Dot delimiter support
+    mfg_dot, exp_dot = calculate_expiry_from_mfg("01.09.2026", 10)
+    assert mfg_dot == "2026-09-01"
+    assert exp_dot == "2026-09-11"
+
+def test_ocr_bno_exclusion_and_date_clamping():
+    # B.NO should not be confused with EXP
+    text = "B.NO: 442A MFG: 01/09/2026 EXP: 15/09/2026"
+    mfg, exp = parse_date_from_ocr(text)
+    assert mfg == "2026-09-01"
+    assert exp == "2026-09-15"
+
+    # Safe day clamping for invalid calendar days (e.g. Feb 31 -> Feb 28)
+    from APP.shelflife_engine import format_matched_date
+    clamped_feb = format_matched_date("31/02/2026", is_expiry=True)
+    assert clamped_feb == "2026-02-28"
+
 def test_expanded_categories(monkeypatch):
     assert "tofu" in CATEGORY_SHELF_LIFE
     assert "oat milk" in CATEGORY_SHELF_LIFE
@@ -81,4 +98,5 @@ def test_expanded_categories(monkeypatch):
     monkeypatch.setattr("APP.shelflife_engine.ask_gemini_shelf_life", lambda name, cat="": None)
     assert estimate_shelf_life_from_text("Honey Jar") == 730
     assert estimate_shelf_life_from_text("Fresh Salmon Fillet") == 2
+
 

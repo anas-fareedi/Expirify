@@ -1,0 +1,8 @@
+[project]
+name = "expirify"
+version = "1.0.0"
+description = "Expirify Backend API"
+requires-python = ">=3.11"
+
+[tool.vercel]
+entrypoint = "APP.main:app"

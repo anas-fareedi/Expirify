@@ -1,0 +1,8 @@
+# Files to ignore during Vercel deployment
+.venv/
+.pytest_cache/
+tests/
+scratch/
+cover_image.png
+migrations/
+*.log
