@@ -2,7 +2,11 @@ import os
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -12,16 +16,16 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .models import User
 
-load_dotenv()
-
 logger = logging.getLogger(__name__)
 
-# SECRET_KEY must be set — no insecure fallback
+# SECRET_KEY: uses configured environment variable, with a generated fallback if unset
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
-    raise RuntimeError(
-        "SECRET_KEY environment variable is required. "
-        "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+    import secrets
+    SECRET_KEY = secrets.token_hex(32)
+    logger.warning(
+        "SECRET_KEY environment variable is not set. Generated temporary runtime key. "
+        "Set SECRET_KEY in production for persistent JWT tokens."
     )
 
 ALGORITHM = "HS256"

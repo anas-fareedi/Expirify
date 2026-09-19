@@ -10,9 +10,11 @@ SECURITY: This client must NEVER be exposed to frontend code.
 import os
 import logging
 from typing import Optional
-from dotenv import load_dotenv
-
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 

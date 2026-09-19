@@ -6,9 +6,11 @@ import calendar
 import requests
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, Tuple
-from dotenv import load_dotenv
-
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 

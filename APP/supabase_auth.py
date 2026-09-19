@@ -12,11 +12,13 @@ validation — no network call to Supabase needed per request.
 import os
 import logging
 from typing import Optional
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 

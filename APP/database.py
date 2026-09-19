@@ -1,11 +1,13 @@
 import os
 import logging
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from sqlalchemy.pool import StaticPool
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -14,10 +16,12 @@ logger = logging.getLogger(__name__)
 DATABASE_URL = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
-    raise RuntimeError(
-        "SUPABASE_DB_URL or DATABASE_URL environment variable is required. "
-        "Copy .env.example to .env and configure your database connection string."
+    logger.warning(
+        "Neither SUPABASE_DB_URL nor DATABASE_URL environment variable is set. "
+        "Falling back to in-memory SQLite database. "
+        "For persistent storage, set DATABASE_URL or SUPABASE_DB_URL in environment variables."
     )
+    DATABASE_URL = "sqlite:///:memory:"
 
 # Convert legacy 'postgres://' scheme to SQLAlchemy compatible 'postgresql://'
 if DATABASE_URL.startswith("postgres://"):
