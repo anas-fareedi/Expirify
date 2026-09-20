@@ -1,5 +1,5 @@
 import re
-from typing import Optional, Dict
+from typing import Optional, Dict, Any, List
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -117,6 +117,15 @@ class GroupUpdate(BaseModel):
 class GroupJoin(BaseModel):
     invite_code: str = Field(..., min_length=1, json_schema_extra={"example": "EXP-7890"})
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            code = data.get("invite_code") or data.get("join_code") or data.get("code")
+            if code:
+                data["invite_code"] = str(code).strip().upper()
+        return data
+
     @field_validator("invite_code")
     @classmethod
     def validate_invite_code(cls, v: str) -> str:
@@ -147,9 +156,16 @@ class GroupOut(BaseModel):
     name: str
     group_type: str
     invite_code: str
+    join_code: Optional[str] = None
     created_by: Optional[int] = None
     member_count: int = 1
     created_at: datetime
+
+    @model_validator(mode="after")
+    def set_join_code(self) -> "GroupOut":
+        if not self.join_code and self.invite_code:
+            self.join_code = self.invite_code
+        return self
 
 
 # ==========================================
@@ -233,7 +249,6 @@ class ProductUpdate(BaseModel):
     mfg_date: Optional[str] = None
     expiry_date: Optional[str] = None
     shelf_life_days: Optional[int] = Field(None, ge=0)
-    status: Optional[str] = None
     quantity: Optional[int] = Field(None, ge=1)
     storage_location: Optional[str] = None
     notes: Optional[str] = Field(None, max_length=1000)
@@ -449,6 +464,6 @@ class CronJobSummary(BaseModel):
     success: bool
     checked_at: Optional[str] = None
     total_notifications: int = 0
-    windows: list = []
+    windows: List[Dict[str, Any]] = []
     error: Optional[str] = None
 

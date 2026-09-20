@@ -11,7 +11,6 @@ for structured output.
 
 import os
 import re
-import glob
 import json
 import base64
 import logging
@@ -38,6 +37,7 @@ ACCEPTED_IMAGE_TYPES = {
 }
 
 _service_account_creds = None
+_service_account_source = None  # Track which source created the cached credentials
 
 
 def _get_google_auth_headers() -> Optional[Dict[str, str]]:
@@ -47,7 +47,7 @@ def _get_google_auth_headers() -> Optional[Dict[str, str]]:
     2. Service Account JSON file (e.g. expirify-*.json or GOOGLE_APPLICATION_CREDENTIALS path)
     3. API Key from GOOGLE_VISION_API_KEY
     """
-    global _service_account_creds
+    global _service_account_creds, _service_account_source
 
     # 1. Try in-memory Service Account JSON string (useful for Render/cloud env vars)
     creds_json_str = os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON")
@@ -57,11 +57,12 @@ def _get_google_auth_headers() -> Optional[Dict[str, str]]:
             import google.auth.transport.requests
 
             creds_data = json.loads(creds_json_str.strip())
-            if _service_account_creds is None:
+            if _service_account_creds is None or _service_account_source != "json_env":
                 _service_account_creds = service_account.Credentials.from_service_account_info(
                     creds_data,
                     scopes=["https://www.googleapis.com/auth/cloud-platform"]
                 )
+                _service_account_source = "json_env"
             req = google.auth.transport.requests.Request()
             if not _service_account_creds.valid:
                 _service_account_creds.refresh(req)
@@ -74,22 +75,18 @@ def _get_google_auth_headers() -> Optional[Dict[str, str]]:
 
     # 2. Try Service Account JSON file path
     json_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-    if not json_path:
-        # Check workspace directory for any matching service account key files
-        json_matches = glob.glob("expirify-*.json")
-        if json_matches:
-            json_path = json_matches[0]
 
     if json_path and os.path.exists(json_path):
         try:
             from google.oauth2 import service_account
             import google.auth.transport.requests
 
-            if _service_account_creds is None:
+            if _service_account_creds is None or _service_account_source != "json_file":
                 _service_account_creds = service_account.Credentials.from_service_account_file(
                     json_path,
                     scopes=["https://www.googleapis.com/auth/cloud-platform"]
                 )
+                _service_account_source = "json_file"
 
             req = google.auth.transport.requests.Request()
             if not _service_account_creds.valid:
@@ -102,7 +99,7 @@ def _get_google_auth_headers() -> Optional[Dict[str, str]]:
         except Exception as e:
             logger.debug(f"Service account token generation skipped/failed: {e}")
 
-    # 2. Try API Key
+    # 3. Try API Key
     api_key = os.getenv("GOOGLE_VISION_API_KEY")
     if api_key and (api_key.startswith("AIza") or len(api_key) >= 30):
         return {
@@ -149,9 +146,8 @@ def _extract_text_via_gemini_vision(image_bytes: bytes, mime_type: str = "image/
     }
 
     try:
-        url = f"{GEMINI_VISION_URL}?key={gemini_key}"
         res = requests.post(
-            url,
+            GEMINI_VISION_URL,
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": gemini_key

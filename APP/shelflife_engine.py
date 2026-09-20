@@ -294,67 +294,62 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
         "fields": "product_name,product_name_en,generic_name,generic_name_en,brands,brand_owner,categories_tags,image_front_url,image_url,status"
     }
 
-    for attempt in range(1):
-        try:
-            response = requests.get(
-                url,
-                params=params,
-                timeout=2.5,
-                headers={"User-Agent": "Expirify/1.0 (contact@expirify.app)"}
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("status") == 1 and "product" in data:
-                    prod = data["product"]
-                    product_name = (
-                        prod.get("product_name")
-                        or prod.get("product_name_en")
-                        or prod.get("generic_name")
-                        or prod.get("generic_name_en")
-                    )
-                    if product_name:
-                        product_name = product_name.strip()
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            timeout=2.5,
+            headers={"User-Agent": "Expirify/1.0 (contact@expirify.app)"}
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if data.get("status") == 1 and "product" in data:
+                prod = data["product"]
+                product_name = (
+                    prod.get("product_name")
+                    or prod.get("product_name_en")
+                    or prod.get("generic_name")
+                    or prod.get("generic_name_en")
+                )
+                if product_name:
+                    product_name = product_name.strip()
 
-                    brand = prod.get("brands") or prod.get("brand_owner") or None
-                    if brand:
-                        brand = brand.split(",")[0].strip()
+                brand = prod.get("brands") or prod.get("brand_owner") or None
+                if brand:
+                    brand = brand.split(",")[0].strip()
 
-                    categories_tags = prod.get("categories_tags")
-                    if categories_tags and len(categories_tags) > 0:
-                        category = categories_tags[0].replace("en:", "").replace("-", " ")
-                    else:
-                        category = "General Food"
+                categories_tags = prod.get("categories_tags")
+                if categories_tags and len(categories_tags) > 0:
+                    category = categories_tags[0].replace("en:", "").replace("-", " ")
+                else:
+                    category = "General Food"
 
-                    image_url = prod.get("image_front_url") or prod.get("image_url")
-                    shelf_life = estimate_shelf_life_from_text(product_name or "", category)
+                image_url = prod.get("image_front_url") or prod.get("image_url")
+                shelf_life = estimate_shelf_life_from_text(product_name or "", category)
 
-                    result = {
-                        "found": True,
-                        "barcode": clean_barcode,
-                        "name": product_name or "Scanned Product",
-                        "brand": brand,
-                        "category": category.title(),
-                        "default_shelf_life_days": shelf_life,
-                        "image_url": image_url,
-                        "source": "Open Food Facts API"
-                    }
+                result = {
+                    "found": True,
+                    "barcode": clean_barcode,
+                    "name": product_name or "Scanned Product",
+                    "brand": brand,
+                    "category": category.title(),
+                    "default_shelf_life_days": shelf_life,
+                    "image_url": image_url,
+                    "source": "Open Food Facts API"
+                }
 
-                    with _cache_lock:
-                        if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
-                            _barcode_cache.clear()
-                        _barcode_cache[clean_barcode] = (result, now_ts)
+                with _cache_lock:
+                    if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
+                        _barcode_cache.clear()
+                    _barcode_cache[clean_barcode] = (result, now_ts)
 
-                    return result
-            break
-        except requests.exceptions.Timeout:
-            logger.warning(f"Barcode lookup timed out for {clean_barcode}")
-            break
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Barcode lookup network error for {clean_barcode}: {e}")
-            break
-        except Exception as e:
-            logger.error(f"Unexpected barcode lookup error for {clean_barcode}: {e}")
-            break
+                return result
+    except requests.exceptions.Timeout:
+        logger.warning(f"Barcode lookup timed out for {clean_barcode}")
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Barcode lookup network error for {clean_barcode}: {e}")
+    except Exception as e:
+        logger.error(f"Unexpected barcode lookup error for {clean_barcode}: {e}")
 
     # Fallback response for unlisted barcodes — name is None so frontend does not overwrite user input
     fallback_result = {

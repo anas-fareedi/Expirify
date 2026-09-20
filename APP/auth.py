@@ -1,5 +1,6 @@
 import os
 import logging
+import secrets
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 try:
@@ -60,42 +61,72 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
             detail="Authentication credentials were not provided",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        sub = payload.get("sub")
-        if sub is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid auth token payload",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        user_id = int(sub)
-    except (JWTError, ValueError, TypeError):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired authentication token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User does not exist or account has been deleted",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return user
-
-
-def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
-    if not token:
-        return None
+    # 1. Try local Expirify JWT decoding
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         sub = payload.get("sub")
         if sub is not None:
             user_id = int(sub)
-            return db.query(User).filter(User.id == user_id).first()
-    except (JWTError, ValueError, TypeError):
-        logger.debug("Optional auth token was invalid, proceeding unauthenticated.")
+            user = db.query(User).filter(User.id == user_id).first()
+            if user is not None:
+                return user
+    except Exception:
+        pass
+
+    # 2. Try Supabase JWT decoding
+    try:
+        from .supabase_auth import _decode_supabase_jwt
+        sp_payload = _decode_supabase_jwt(token)
+        sp_sub = sp_payload.get("sub")
+        sp_email = sp_payload.get("email")
+        if sp_sub and sp_email:
+            # Require a real email claim — never auto-create accounts with guessed addresses
+            sp_email = sp_email.strip().lower()
+            user = db.query(User).filter(User.email == sp_email).first()
+            if not user:
+                user = User(
+                    name=sp_email.split("@")[0],
+                    email=sp_email,
+                    password_hash=hash_password(secrets.token_hex(32)),
+                )
+                db.add(user)
+                db.commit()
+                db.refresh(user)
+            return user
+    except Exception:
+        pass
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
+    if not token:
+        return None
+    # 1. Try local Expirify JWT
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        sub = payload.get("sub")
+        if sub is not None:
+            user_id = int(sub)
+            user = db.query(User).filter(User.id == user_id).first()
+            if user is not None:
+                return user
+    except Exception:
+        pass
+
+    # 2. Try Supabase JWT
+    try:
+        from .supabase_auth import _decode_supabase_jwt
+        sp_payload = _decode_supabase_jwt(token)
+        sp_sub = sp_payload.get("sub")
+        sp_email = sp_payload.get("email")
+        if sp_sub and sp_email:
+            return db.query(User).filter(User.email == sp_email.strip().lower()).first()
+    except Exception:
+        pass
+
     return None

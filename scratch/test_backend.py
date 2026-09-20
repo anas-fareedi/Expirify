@@ -2,6 +2,10 @@ import os
 import sys
 import time
 
+# Isolate database for tests
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["SUPABASE_DB_URL"] = "sqlite:///:memory:"
+
 # Add workspace to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -104,6 +108,29 @@ def run_tests():
     }, headers=headers_phone)
     assert r_grp_join.status_code == 200, f"Group join failed: {r_grp_join.text}"
     print("User Sam Phone joined group:", r_grp_join.json()["name"])
+
+    # Test /lists aliases
+    print("\n=== 6b. Testing /lists and /lists/join Endpoints ===")
+    r_list_create = client.post("/lists", json={
+        "name": "Home Fridge List",
+        "group_type": "Home"
+    }, headers=headers_email)
+    assert r_list_create.status_code == 200, f"/lists create failed: {r_list_create.text}"
+    created_list = r_list_create.json()
+    assert "join_code" in created_list
+    assert created_list["join_code"] == created_list["invite_code"]
+    print(f"Created List '{created_list['name']}' with join_code: {created_list['join_code']}")
+
+    r_list_join = client.post("/lists/join", json={
+        "join_code": created_list["join_code"]
+    }, headers=headers_phone)
+    assert r_list_join.status_code == 200, f"/lists/join failed: {r_list_join.text}"
+    print("User joined list using join_code successfully!")
+
+    r_lists = client.get("/lists", headers=headers_email)
+    assert r_lists.status_code == 200
+    assert len(r_lists.json()) >= 2
+    print(f"User retrieved {len(r_lists.json())} shared lists via /lists")
 
     print("\n=== 7. Testing IDOR Protection on Group Members ===")
     # User who is a member CAN list members

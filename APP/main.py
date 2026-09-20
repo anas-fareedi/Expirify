@@ -1,5 +1,5 @@
 import os
-import random
+import secrets
 import string
 import logging
 import time
@@ -8,7 +8,7 @@ import re
 import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 try:
     from dotenv import load_dotenv
@@ -140,9 +140,10 @@ _origin_regex = (
 )
 
 if _allowed_origins_raw.strip() == "*":
-    # When wildcard is requested, allow any origin with credentials via regex match
+    # Wildcard mode: allow only the trusted-origin regex patterns (localhost, lovable, vercel, render).
+    # Do NOT append r"|.*" — that would allow ANY website to make credentialed requests (CSRF risk).
     _cors_origins = []
-    _cors_origin_regex = _origin_regex + r"|.*"
+    _cors_origin_regex = _origin_regex
 else:
     _cors_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()]
     _cors_origin_regex = _origin_regex
@@ -170,10 +171,18 @@ _last_cleanup_time = time.time()
 
 
 def _get_client_ip(request: Request) -> str:
-    """Extract real client IP considering reverse proxy headers."""
+    """Extract real client IP from reverse-proxy headers.
+
+    Uses the LAST entry in X-Forwarded-For (appended by the trusted reverse proxy),
+    not the first entry which is client-controlled and trivially spoofed.
+    Falls back to X-Real-IP, then the direct TCP connection address.
+    """
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        # Last IP is injected by the trusted reverse proxy (Render / nginx), not the client
+        ips = [ip.strip() for ip in forwarded.split(",") if ip.strip()]
+        if ips:
+            return ips[-1]
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
@@ -214,7 +223,7 @@ def generate_unique_invite_code(db: Session, prefix: str = "EXP-") -> str:
     """Generate a unique invite code, retrying on collision."""
     chars = string.ascii_uppercase + string.digits
     for _ in range(MAX_INVITE_CODE_ATTEMPTS):
-        code = f"{prefix}{''.join(random.choices(chars, k=6))}"
+        code = f"{prefix}{''.join(secrets.choice(chars) for _ in range(6))}"
         existing = db.query(Group).filter(Group.invite_code == code).first()
         if not existing:
             return code
@@ -488,6 +497,8 @@ def get_profile(current_user: User = Depends(get_current_user)):
 
 @app.post("/groups", response_model=GroupOut, tags=["Groups"])
 @app.post("/groups/create", response_model=GroupOut, tags=["Groups"])
+@app.post("/lists", response_model=GroupOut, tags=["Lists"])
+@app.post("/lists/create", response_model=GroupOut, tags=["Lists"])
 def create_group(group_data: GroupCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     code = generate_unique_invite_code(db)
     try:
@@ -524,6 +535,7 @@ def create_group(group_data: GroupCreate, current_user: User = Depends(get_curre
 
 
 @app.post("/groups/join", response_model=GroupOut, tags=["Groups"])
+@app.post("/lists/join", response_model=GroupOut, tags=["Lists"])
 def join_group(join_data: GroupJoin, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     code = join_data.invite_code.strip().upper()
     group = db.query(Group).filter(Group.invite_code == code).first()
@@ -562,6 +574,7 @@ def join_group(join_data: GroupJoin, current_user: User = Depends(get_current_us
 
 
 @app.get("/groups", response_model=List[GroupOut], tags=["Groups"])
+@app.get("/lists", response_model=List[GroupOut], tags=["Lists"])
 def list_user_groups(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     user_group_ids = [
         gid for (gid,) in db.query(GroupMember.group_id).filter(GroupMember.user_id == current_user.id).all()
@@ -595,6 +608,7 @@ def list_user_groups(current_user: User = Depends(get_current_user), db: Session
 
 
 @app.get("/groups/{group_id}", response_model=GroupOut, tags=["Groups"])
+@app.get("/lists/{group_id}", response_model=GroupOut, tags=["Lists"])
 def get_group(group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _verify_group_membership(db, group_id, current_user.id)
     group = db.query(Group).filter(Group.id == group_id).first()
@@ -614,6 +628,7 @@ def get_group(group_id: int, current_user: User = Depends(get_current_user), db:
 
 
 @app.put("/groups/{group_id}", response_model=GroupOut, tags=["Groups"])
+@app.put("/lists/{group_id}", response_model=GroupOut, tags=["Lists"])
 def update_group(
     group_id: int,
     group_data: GroupUpdate,
@@ -643,6 +658,7 @@ def update_group(
 
 
 @app.delete("/groups/{group_id}", tags=["Groups"])
+@app.delete("/lists/{group_id}", tags=["Lists"])
 def delete_group(group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     group = _verify_group_admin(db, group_id, current_user.id)
     db.delete(group)
@@ -651,6 +667,7 @@ def delete_group(group_id: int, current_user: User = Depends(get_current_user), 
 
 
 @app.get("/groups/{group_id}/members", response_model=List[GroupMemberOut], tags=["Groups"])
+@app.get("/lists/{group_id}/members", response_model=List[GroupMemberOut], tags=["Lists"])
 def list_group_members(group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _verify_group_membership(db, group_id, current_user.id)
 
@@ -676,6 +693,7 @@ def list_group_members(group_id: int, current_user: User = Depends(get_current_u
 
 
 @app.put("/groups/{group_id}/members/{user_id}", response_model=GroupMemberOut, tags=["Groups"])
+@app.put("/lists/{group_id}/members/{user_id}", response_model=GroupMemberOut, tags=["Lists"])
 def update_group_member_role(
     group_id: int,
     user_id: int,
@@ -709,6 +727,7 @@ def update_group_member_role(
 
 
 @app.delete("/groups/{group_id}/members/{user_id}", tags=["Groups"])
+@app.delete("/lists/{group_id}/members/{user_id}", tags=["Lists"])
 def remove_group_member(
     group_id: int,
     user_id: int,
@@ -734,6 +753,7 @@ def remove_group_member(
 
 
 @app.post("/groups/{group_id}/leave", tags=["Groups"])
+@app.post("/lists/{group_id}/leave", tags=["Lists"])
 def leave_group(group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     membership = _verify_group_membership(db, group_id, current_user.id)
     db.delete(membership)
@@ -841,7 +861,12 @@ def _query_products(
     limit: Optional[int] = None,
     offset: Optional[int] = None,
 ) -> List[ProductOut]:
-    """Internal product query engine with filtering and permission checking."""
+    """Internal product query engine with filtering and permission checking.
+
+    Status filtering and pagination are pushed to the database for efficiency.
+    Status thresholds mirror compute_product_status: expired (<0d), expiring_soon (0–3d), fresh (>3d).
+    YYYY-MM-DD strings are lexicographically sortable, making SQL date-range comparisons safe.
+    """
     query = db.query(ProductItem)
 
     if group_id is not None:
@@ -868,21 +893,30 @@ def _query_products(
             (ProductItem.barcode.ilike(s_term))
         )
 
-    products = query.order_by(ProductItem.expiry_date.asc()).all()
+    # Translate status filter into SQL using expiry_date string comparison.
+    # Thresholds exactly match compute_product_status so live status never diverges.
+    if status:
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        expiring_soon_cutoff = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%d")
+        if status == "expired":
+            query = query.filter(ProductItem.expiry_date < today_str)
+        elif status == "expiring_soon":
+            query = query.filter(
+                ProductItem.expiry_date >= today_str,
+                ProductItem.expiry_date <= expiring_soon_cutoff,
+            )
+        elif status == "fresh":
+            query = query.filter(ProductItem.expiry_date > expiring_soon_cutoff)
 
-    result = []
-    for p in products:
-        product_out = _build_product_out(p)
-        if status and product_out.status != status:
-            continue
-        result.append(product_out)
+    query = query.order_by(ProductItem.expiry_date.asc())
 
+    # Apply pagination at the database level — avoids loading the entire table into Python
     if offset is not None:
-        result = result[offset:]
+        query = query.offset(offset)
     if limit is not None:
-        result = result[:limit]
+        query = query.limit(limit)
 
-    return result
+    return [_build_product_out(p) for p in query.all()]
 
 
 @app.post("/products", response_model=ProductOut, tags=["Products"])
@@ -902,7 +936,7 @@ def create_product(
         name=prod.name.strip(),
         brand=prod.brand,
         barcode=prod.barcode,
-        category=prod.category or "General Food",
+        category=(prod.category.title() if prod.category else "General Food"),
         mfg_date=prod.mfg_date,
         expiry_date=prod.expiry_date,
         shelf_life_days=prod.shelf_life_days,
@@ -1035,10 +1069,14 @@ def update_product(
 
     _verify_product_access(db, p, current_user.id)
 
+    # Fields that should never be cleared to None
+    _REQUIRED_FIELDS = {"name", "expiry_date"}
+
     data_dict = prod_data.model_dump(exclude_unset=True)
     for field, val in data_dict.items():
-        if val is not None:
-            setattr(p, field, val)
+        if val is None and field in _REQUIRED_FIELDS:
+            continue  # Don't clear required fields
+        setattr(p, field, val)
 
     # Re-calculate status and keep in sync with DB if expiry_date changed
     if "expiry_date" in data_dict and data_dict["expiry_date"]:
@@ -1081,15 +1119,15 @@ def _validate_image_format(content_type: str, filename: str) -> bool:
 
 def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> ImageScanResponse:
     """Core image OCR pipeline: text extraction, date parsing, and shelf life estimation."""
+    if not image_bytes:
+        return ImageScanResponse(success=False, error="Empty image file.")
+
     if len(image_bytes) > MAX_IMAGE_SIZE_BYTES:
         return ImageScanResponse(
             success=False,
             error=f"Image too large ({len(image_bytes) / 1024 / 1024:.1f} MB). "
                   f"Maximum size is {MAX_IMAGE_SIZE_BYTES / 1024 / 1024:.0f} MB."
         )
-
-    if not image_bytes:
-        return ImageScanResponse(success=False, error="Empty image file.")
 
     # Step 1: OCR — extract raw text from image
     raw_text = extract_text_from_image(image_bytes)
@@ -1343,8 +1381,17 @@ def trigger_expiry_check_manual(
 ):
     """
     Manually trigger the daily expiry check cron job.
-    Useful for testing. Requires Supabase JWT authentication.
+    Useful for testing. Requires Supabase JWT authentication with admin privileges.
     """
-    logger.info(f"Manual expiry check triggered by user {user_id}")
+    # Admin whitelist — configured as comma-separated Supabase UUIDs in ADMIN_USER_IDS env var.
+    # Strip whitespace from each entry to guard against copy-paste errors.
+    ADMIN_USER_IDS = [uid.strip() for uid in os.getenv("ADMIN_USER_IDS", "").split(",") if uid.strip()]
+    if not ADMIN_USER_IDS or user_id not in ADMIN_USER_IDS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required to trigger the expiry check."
+        )
+
+    logger.info(f"Manual expiry check triggered by admin user {user_id}")
     result = run_expiry_check_manual()
     return CronJobSummary(**result)

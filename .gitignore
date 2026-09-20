@@ -1,6 +1,10 @@
 .env
 .env.example
+# Google Cloud Service Account JSON key files — revoke any leaked key immediately, never re-commit
 expirify-507518-78fa9bbba122.json
+expirify-*.json
+*-serviceaccount.json
+*-service-account.json
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
