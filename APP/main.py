@@ -141,11 +141,12 @@ _origin_regex = (
     r"|^https://.*\.lovable\.app$"
     r"|^https://.*\.lovable\.dev$"
     r"|^https://.*\.vercel\.app$"
+    r"|^https://expirify\.anasfareedi\.in$"
     r"|^https://.*\.onrender\.com$"
 )
 
 if _allowed_origins_raw.strip() == "*":
-    # Wildcard mode: allow only the trusted-origin regex patterns (localhost, lovable, vercel, render).
+    # Wildcard mode: allow only the trusted-origin regex patterns.
     # Do NOT append r"|.*" — that would allow ANY website to make credentialed requests (CSRF risk).
     _cors_origins = []
     _cors_origin_regex = _origin_regex

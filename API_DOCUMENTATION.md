@@ -10,7 +10,7 @@ Welcome to the **Expirify Backend API Documentation**. This document provides al
 - **Local Testing Base URL**: `http://127.0.0.1:8000`
 - **Interactive Swagger Docs**: `http://127.0.0.1:8000/docs` or `https://expirify.onrender.com/docs`
 - **Database Engine**: **Supabase (PostgreSQL)** via `SUPABASE_DB_URL` environment variable.
-- **CORS Support**: Proxy-aware and regex-enabled for `localhost`, `127.0.0.1`, Lovable preview sandboxes (`*.lovableproject.com`, `*.lovable.app`, `*.lovable.dev`), and Vercel deployments (`*.vercel.app`) with credentials enabled.
+- **CORS Support**: Proxy-aware and regex-enabled for `localhost`, `127.0.0.1`, Lovable preview sandboxes (`*.lovableproject.com`, `*.lovable.app`, `*.lovable.dev`), Vercel deployments (`*.vercel.app`), and `https://expirify.anasfareedi.in` with credentials enabled. If `ALLOWED_ORIGINS` is explicitly configured, include each frontend origin as a comma-separated value.
 
 ---
 

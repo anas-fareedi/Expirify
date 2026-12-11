@@ -158,6 +158,7 @@ def test_cors_headers_for_lovable_and_localhost(client):
         "https://preview-123.lovableproject.com",
         "https://my-app.lovable.app",
         "https://expirify.vercel.app",
+        "https://expirify.anasfareedi.in",
     ]
 
     for origin in test_origins:
