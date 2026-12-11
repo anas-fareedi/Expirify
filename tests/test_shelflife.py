@@ -98,5 +98,46 @@ def test_expanded_categories(monkeypatch):
     monkeypatch.setattr("APP.shelflife_engine.ask_gemini_shelf_life", lambda name, cat="": None)
     assert estimate_shelf_life_from_text("Honey Jar") == 730
     assert estimate_shelf_life_from_text("Fresh Salmon Fillet") == 2
+    # Regression checks for longest-first word-boundary matching
+    assert estimate_shelf_life_from_text("Organic Oat Milk") == 14
+    assert estimate_shelf_life_from_text("Unsweetened Almond Milk") == 14
+    assert estimate_shelf_life_from_text("Vanilla Ice Cream") == 90
+    assert estimate_shelf_life_from_text("Mixed Dry Fruit") == 180
+    assert estimate_shelf_life_from_text("Ranch Salad Dressing") == 120
+    assert estimate_shelf_life_from_text("Herbal Shampoo") == 730
+
+
+def test_ocr_invalid_dates_and_multiline():
+    from APP.shelflife_engine import format_matched_date
+
+    # Unparseable dates should return None instead of silently substituting today's date
+    assert format_matched_date("SEE BOTTOM", is_expiry=True) is None
+    assert format_matched_date("15/26", is_expiry=True) is None
+
+    # Multi-line keyword labels should still extract dates
+    mfg, exp = parse_date_from_ocr("MFG DATE:\n01/09/2026\nEXPIRY DATE:\n09/2026")
+    assert mfg == "2026-09-01"
+    assert exp == "2026-09-30"
+
+
+def test_auth_and_supabase_security_helpers(monkeypatch):
+    from unittest.mock import MagicMock
+    from fastapi import HTTPException
+    from APP.auth import _is_verified_supabase_identity
+    import APP.supabase_auth as sa
+
+    assert _is_verified_supabase_identity({"sub": "u1", "email": "a@b.com"}) is True
+    assert _is_verified_supabase_identity({"sub": "u1", "email": "a@b.com", "email_verified": False}) is False
+    assert _is_verified_supabase_identity({"sub": "u1", "email": "a@b.com", "is_anonymous": True}) is False
+    assert _is_verified_supabase_identity({"sub": "u1", "email": "a@b.com", "email_confirmed_at": None}) is False
+
+    # When SUPABASE_JWT_SECRET is unset and Supabase API rejects the token, return 401 (not 503)
+    monkeypatch.setattr(sa, "SUPABASE_JWT_SECRET", None)
+    mock_admin = MagicMock()
+    mock_admin.auth.get_user.side_effect = Exception("invalid token")
+    monkeypatch.setattr("APP.supabase_client.get_supabase_admin_client", lambda: mock_admin)
+    with pytest.raises(HTTPException) as exc_info:
+        sa._decode_supabase_jwt("bad.jwt.token")
+    assert exc_info.value.status_code == 401
 
 

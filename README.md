@@ -8,14 +8,14 @@ url -  https://expirify.onrender.com
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-336791.svg?style=flat&logo=postgresql&logoColor=white)](https://supabase.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**Expirify** is a high-performance, robust REST backend API for smart barcode/QR code expiry tracking and food/medicine inventory management. It combines Google Cloud Vision OCR, Gemini 2.5 Flash AI, Open Food Facts barcode lookup, camera OCR date parsing, Supabase integration, and scheduled expiry notifications.
+**Expirify** is a high-performance, robust REST backend API for smart barcode/QR code expiry tracking and food/medicine inventory management. It combines Gemini Multimodal AI for label OCR and shelf-life estimation, Open Food Facts barcode lookup, ZXing-JS client-side barcode/QR scanning, Supabase integration, and scheduled expiry notifications.
 
 ---
 
 ## ✨ Features & Capabilities
 
 - 🔐 **Dual Auth System**: Standalone JWT auth (email & phone signup/login) **plus** Supabase JWT validation for frontend integration with Lovable/React apps.
-- 📷 **Image OCR Scanning**: Upload product label photos → Google Cloud Vision extracts text → intelligent date parser finds MFG/EXP dates → returns structured JSON.
+- 📷 **Image OCR Scanning**: Upload product label photos → Gemini Multimodal extracts text → intelligent date parser finds MFG/EXP dates → returns structured JSON.
 - 📊 **Barcode / QR Scanning**: Instant Open Food Facts barcode recognition with optimized lightweight payloads and thread-safe in-memory caching.
 - 🧠 **AI & Smart Shelf-Life Engine**: Tiered shelf life estimation combining Gemini 2.5 Flash LLM with an expanded local database of 50+ food, medicine, and personal care categories.
 - 🔍 **Camera OCR Date Parser**: Intelligent extraction of MFG and EXP dates from noisy camera text, supporting standard ISO, textual month names (`01 SEP 2026`, `EXP OCT 2026`), and Month-Year packaging formats (`MM/YYYY`).
@@ -23,7 +23,7 @@ url -  https://expirify.onrender.com
 - 👥 **Group & Pantry Sharing**: Multi-tenant group spaces (Home, Office, Hostel, Gym, Custom) with role-based access control (Admin / Member), unique invite codes, and member management.
 - 📊 **Inventory & Freshness Tracking**: Real-time status computation (`fresh`, `expiring_soon`, `expired`), search with SQL wildcard escaping, category/storage location filtering, and dedicated dashboard analytics summaries.
 - 🛡️ **Hardened Security**:
-  - Proxy-aware rate limiter with memory leak protection (`X-Forwarded-For` / `X-Real-IP`).
+  - Proxy-aware rate limiter with memory leak protection (`X-Forwarded-For`) on auth, group join, and AI/OCR scan endpoints.
   - IDOR protected group and inventory access control.
   - Cross-date integrity validation (`mfg_date <= expiry_date`).
   - Comprehensive database indexing on foreign keys and filter fields.
@@ -36,8 +36,7 @@ url -  https://expirify.onrender.com
 - **Database ORM**: SQLAlchemy 2.0 (PostgreSQL / Supabase + SQLite dialect-aware support)
 - **Validation**: Pydantic v2
 - **Authentication**: Python-Jose (JWT), Passlib (PBKDF2-SHA256), PyJWT (Supabase JWT validation)
-- **OCR**: Google Cloud Vision API (image label scanning)
-- **AI**: Google Gemini 2.5 Flash API (shelf life estimation)
+- **OCR & AI**: Google Gemini 2.5 Flash Multimodal API (label text extraction & shelf-life estimation)
 - **External APIs**: Open Food Facts (barcode lookup)
 - **Scheduling**: APScheduler (daily expiry cron job)
 - **Supabase**: supabase-py (notification writes, cross-user queries)
@@ -73,16 +72,14 @@ cp .env.example .env
 # Required — Core
 SUPABASE_DB_URL=postgresql://postgres:[PASSWORD]@db.[PROJECT-REF].supabase.co:5432/postgres
 SECRET_KEY=your_secure_random_jwt_secret_key
-ALLOWED_ORIGINS=*
+# Set explicit frontend origins in production (avoid * in production)
+ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173
 GEMINI_API_KEY=your_gemini_api_key_here
 
 # Required — Supabase Integration (for notifications & frontend auth)
 SUPABASE_URL=https://[PROJECT-REF].supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your_service_role_key_here
 SUPABASE_JWT_SECRET=your_jwt_secret_here
-
-# Required — Image OCR
-GOOGLE_VISION_API_KEY=your_google_vision_api_key_here
 ```
 
 ### 3. Create Notifications Table

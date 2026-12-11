@@ -1,4 +1,5 @@
 import os
+import asyncio
 import secrets
 import string
 import logging
@@ -40,7 +41,8 @@ from .auth import (
 )
 from .shelflife_engine import (
     lookup_barcode, estimate_shelf_life_from_text,
-    calculate_expiry_from_mfg, parse_date_from_ocr
+    calculate_expiry_from_mfg, parse_date_from_ocr,
+    match_category_shelf_life
 )
 from .supabase_auth import get_supabase_user, get_optional_supabase_user
 from .vision_ocr import extract_text_from_image, extract_product_name_from_ocr, ACCEPTED_IMAGE_TYPES, MAX_IMAGE_SIZE_BYTES
@@ -75,9 +77,12 @@ async def lifespan(app: FastAPI):
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
         from apscheduler.triggers.cron import CronTrigger
 
+        async def _scheduled_expiry_check():
+            await asyncio.to_thread(run_daily_expiry_check)
+
         scheduler = AsyncIOScheduler()
         scheduler.add_job(
-            run_daily_expiry_check,
+            _scheduled_expiry_check,
             CronTrigger(hour=6, minute=0),  # 6:00 AM UTC daily
             id="daily_expiry_check",
             replace_existing=True,
@@ -144,9 +149,13 @@ if _allowed_origins_raw.strip() == "*":
     # Do NOT append r"|.*" — that would allow ANY website to make credentialed requests (CSRF risk).
     _cors_origins = []
     _cors_origin_regex = _origin_regex
+    if os.getenv("RENDER") or os.getenv("VERCEL"):
+        logger.warning(
+            "ALLOWED_ORIGINS is '*' in production. Set explicit comma-separated origins in ALLOWED_ORIGINS."
+        )
 else:
     _cors_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()]
-    _cors_origin_regex = _origin_regex
+    _cors_origin_regex = None
 
 app.add_middleware(
     CORSMiddleware,
@@ -164,9 +173,11 @@ app.add_middleware(
 # ==========================================
 
 _rate_limit_lock = threading.Lock()
-_login_attempts: dict[str, list[float]] = defaultdict(list)
+_rate_limit_attempts: dict[str, list[float]] = defaultdict(list)
 _RATE_LIMIT_WINDOW = 300  # 5 minutes
-_RATE_LIMIT_MAX_ATTEMPTS = 10  # max 10 attempts per window
+_RATE_LIMIT_MAX_ATTEMPTS = 10  # max 10 attempts per window for auth/join endpoints
+_SCAN_RATE_LIMIT_WINDOW = 60  # 1 minute
+_SCAN_RATE_LIMIT_MAX_ATTEMPTS = 30  # max 30 scan/AI lookups per minute per IP
 _last_cleanup_time = time.time()
 
 
@@ -175,7 +186,7 @@ def _get_client_ip(request: Request) -> str:
 
     Uses the LAST entry in X-Forwarded-For (appended by the trusted reverse proxy),
     not the first entry which is client-controlled and trivially spoofed.
-    Falls back to X-Real-IP, then the direct TCP connection address.
+    Falls back to the direct TCP connection address, then X-Real-IP.
     """
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
@@ -183,33 +194,42 @@ def _get_client_ip(request: Request) -> str:
         ips = [ip.strip() for ip in forwarded.split(",") if ip.strip()]
         if ips:
             return ips[-1]
+    if request.client and request.client.host:
+        return request.client.host
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
-    return request.client.host if request.client else "127.0.0.1"
+    return "127.0.0.1"
 
 
-def _check_rate_limit(client_ip: str):
-    """Raises 429 if the client has exceeded the login rate limit. Clean stale keys periodically."""
+def _check_rate_limit(
+    client_ip: str,
+    bucket: str = "auth",
+    max_attempts: int = _RATE_LIMIT_MAX_ATTEMPTS,
+    window: int = _RATE_LIMIT_WINDOW,
+):
+    """Raises 429 if the client has exceeded the rate limit for the given bucket."""
     global _last_cleanup_time
     now = time.time()
+    key = f"{bucket}:{client_ip}"
 
     with _rate_limit_lock:
         # Periodic cleanup every 10 minutes to prevent memory leak
         if now - _last_cleanup_time > 600:
-            stale_keys = [ip for ip, times in _login_attempts.items() if not times or now - times[-1] >= _RATE_LIMIT_WINDOW]
-            for ip in stale_keys:
-                del _login_attempts[ip]
+            max_window = max(_RATE_LIMIT_WINDOW, _SCAN_RATE_LIMIT_WINDOW)
+            stale_keys = [k for k, times in _rate_limit_attempts.items() if not times or now - times[-1] >= max_window]
+            for k in stale_keys:
+                del _rate_limit_attempts[k]
             _last_cleanup_time = now
 
-        attempts = _login_attempts[client_ip]
-        _login_attempts[client_ip] = [t for t in attempts if now - t < _RATE_LIMIT_WINDOW]
-        if len(_login_attempts[client_ip]) >= _RATE_LIMIT_MAX_ATTEMPTS:
+        attempts = _rate_limit_attempts[key]
+        _rate_limit_attempts[key] = [t for t in attempts if now - t < window]
+        if len(_rate_limit_attempts[key]) >= max_attempts:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many login attempts. Please try again later."
+                detail="Too many requests. Please try again later."
             )
-        _login_attempts[client_ip].append(now)
+        _rate_limit_attempts[key].append(now)
 
 
 # ==========================================
@@ -321,24 +341,44 @@ def _verify_group_membership(db: Session, group_id: int, user_id: int) -> GroupM
 
 
 def _verify_group_admin(db: Session, group_id: int, user_id: int) -> Group:
-    """Verify the current user is an admin or creator of the specified group."""
+    """Verify the current user is an active admin (or creator who is still a member) of the group."""
     group = db.query(Group).filter(Group.id == group_id).first()
     if not group:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found.")
-
-    if group.created_by == user_id:
-        return group
 
     membership = db.query(GroupMember).filter(
         GroupMember.group_id == group_id,
         GroupMember.user_id == user_id,
     ).first()
-    if not membership or membership.role != "admin":
+    if not membership or (membership.role != "admin" and group.created_by != user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required for this group action."
         )
     return group
+
+
+def _ensure_remaining_admin_before_departure(db: Session, group: Group, leaving_user_id: int):
+    """Prevent leaving or removing the sole admin while other members remain in the group."""
+    total_members = db.query(func.count(GroupMember.id)).filter(GroupMember.group_id == group.id).scalar() or 0
+    if total_members <= 1:
+        return
+
+    other_admins = (
+        db.query(func.count(GroupMember.id))
+        .filter(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id != leaving_user_id,
+            GroupMember.role == "admin",
+        )
+        .scalar()
+        or 0
+    )
+    if other_admins == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot remove the only admin while other members remain. Promote another member to admin or delete the group.",
+        )
 
 
 def _escape_like_term(term: str) -> str:
@@ -389,7 +429,8 @@ def health():
 
 @app.post("/signup", response_model=Token, tags=["Auth"])
 @app.post("/api/auth/signup", response_model=Token, tags=["Auth"])
-def signup(user_data: UserSignup, db: Session = Depends(get_db)):
+def signup(user_data: UserSignup, request: Request, db: Session = Depends(get_db)):
+    _check_rate_limit(_get_client_ip(request), bucket="signup")
     if not user_data.email and not user_data.phone:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -461,7 +502,7 @@ def signup(user_data: UserSignup, db: Session = Depends(get_db)):
 @app.post("/api/auth/login", response_model=Token, tags=["Auth"])
 def login(login_data: UserLogin, request: Request, db: Session = Depends(get_db)):
     client_ip = _get_client_ip(request)
-    _check_rate_limit(client_ip)
+    _check_rate_limit(client_ip, bucket="login")
 
     identifier = login_data.identifier.strip()
 
@@ -536,7 +577,8 @@ def create_group(group_data: GroupCreate, current_user: User = Depends(get_curre
 
 @app.post("/groups/join", response_model=GroupOut, tags=["Groups"])
 @app.post("/lists/join", response_model=GroupOut, tags=["Lists"])
-def join_group(join_data: GroupJoin, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def join_group(join_data: GroupJoin, request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _check_rate_limit(_get_client_ip(request), bucket="join")
     code = join_data.invite_code.strip().upper()
     group = db.query(Group).filter(Group.invite_code == code).first()
     if not group:
@@ -701,7 +743,7 @@ def update_group_member_role(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    _verify_group_admin(db, group_id, current_user.id)
+    group = _verify_group_admin(db, group_id, current_user.id)
 
     membership = db.query(GroupMember).filter(
         GroupMember.group_id == group_id,
@@ -709,6 +751,15 @@ def update_group_member_role(
     ).first()
     if not membership:
         raise HTTPException(status_code=404, detail="Group member not found.")
+
+    if role_data.role != "admin":
+        if group.created_by == user_id and current_user.id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot demote the group creator."
+            )
+        if membership.role == "admin":
+            _ensure_remaining_admin_before_departure(db, group, user_id)
 
     membership.role = role_data.role
     db.commit()
@@ -734,9 +785,18 @@ def remove_group_member(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    group = db.query(Group).filter(Group.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found.")
+
     # Allow self-removal (leaving) or admin removal
     if current_user.id != user_id:
         _verify_group_admin(db, group_id, current_user.id)
+        if group.created_by == user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot remove the group creator."
+            )
     else:
         _verify_group_membership(db, group_id, current_user.id)
 
@@ -747,6 +807,9 @@ def remove_group_member(
     if not membership:
         raise HTTPException(status_code=404, detail="Member not found in this group.")
 
+    if membership.role == "admin":
+        _ensure_remaining_admin_before_departure(db, group, user_id)
+
     db.delete(membership)
     db.commit()
     return {"message": "Member removed from group successfully", "group_id": group_id, "user_id": user_id}
@@ -755,7 +818,14 @@ def remove_group_member(
 @app.post("/groups/{group_id}/leave", tags=["Groups"])
 @app.post("/lists/{group_id}/leave", tags=["Lists"])
 def leave_group(group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.query(Group).filter(Group.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found.")
+
     membership = _verify_group_membership(db, group_id, current_user.id)
+    if membership.role == "admin":
+        _ensure_remaining_admin_before_departure(db, group, current_user.id)
+
     db.delete(membership)
     db.commit()
     return {"message": "You have left the group successfully", "group_id": group_id}
@@ -768,7 +838,13 @@ def leave_group(group_id: int, current_user: User = Depends(get_current_user), d
 @app.post("/products/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.post("/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.post("/api/v1/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
-def scan_barcode_endpoint(payload: BarcodeScanRequest):
+def scan_barcode_endpoint(payload: BarcodeScanRequest, request: Request):
+    _check_rate_limit(
+        _get_client_ip(request),
+        bucket="scan",
+        max_attempts=_SCAN_RATE_LIMIT_MAX_ATTEMPTS,
+        window=_SCAN_RATE_LIMIT_WINDOW,
+    )
     barcode = payload.barcode.strip()
     info = lookup_barcode(barcode)
 
@@ -791,24 +867,37 @@ def scan_barcode_endpoint(payload: BarcodeScanRequest):
 @app.get("/products/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.get("/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.get("/api/v1/scan-barcode/{barcode}", response_model=BarcodeScanResponse, tags=["Scanner"])
-def scan_barcode_get_by_path(barcode: str):
+def scan_barcode_get_by_path(barcode: str, request: Request):
     """Direct URL lookup for barcode (e.g. GET /products/scan-barcode/5449000000996)."""
-    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode))
+    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode), request)
 
 
 @app.get("/products/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
 @app.get("/scan-barcode", response_model=BarcodeScanResponse, tags=["Scanner"])
-def scan_barcode_get_by_query(barcode: str = Query(..., description="Barcode number to scan")):
+def scan_barcode_get_by_query(request: Request, barcode: str = Query(..., description="Barcode number to scan")):
     """Query parameter lookup for barcode (e.g. GET /products/scan-barcode?barcode=5449000000996)."""
-    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode))
+    return scan_barcode_endpoint(BarcodeScanRequest(barcode=barcode), request)
 
 
 @app.post("/products/estimate-expiry", response_model=ShelfLifeResponse, tags=["Scanner"])
 @app.post("/estimate-expiry", response_model=ShelfLifeResponse, tags=["Scanner"])
-def estimate_expiry_endpoint(payload: ShelfLifeRequest):
-    prod_name = payload.product_name or "General Food Product"
+def estimate_expiry_endpoint(payload: ShelfLifeRequest, request: Request):
+    _check_rate_limit(
+        _get_client_ip(request),
+        bucket="scan",
+        max_attempts=_SCAN_RATE_LIMIT_MAX_ATTEMPTS,
+        window=_SCAN_RATE_LIMIT_WINDOW,
+    )
+    prod_name = payload.product_name or ""
     cat = payload.category or ""
 
+    if payload.barcode and (not prod_name or not cat):
+        b_info = lookup_barcode(payload.barcode)
+        if b_info.get("found"):
+            prod_name = prod_name or b_info.get("name") or ""
+            cat = cat or b_info.get("category") or ""
+
+    prod_name = prod_name or "General Food Product"
     shelf_life = estimate_shelf_life_from_text(prod_name, cat)
     mfg_fmt, exp_fmt = calculate_expiry_from_mfg(payload.mfg_date, shelf_life)
 
@@ -824,22 +913,29 @@ def estimate_expiry_endpoint(payload: ShelfLifeRequest):
 
 @app.post("/products/extract-label", response_model=ExtractLabelResponse, tags=["Scanner"])
 @app.post("/extract-label", response_model=ExtractLabelResponse, tags=["Scanner"])
-def extract_label_endpoint(payload: ExtractLabelRequest):
+def extract_label_endpoint(payload: ExtractLabelRequest, request: Request):
+    _check_rate_limit(
+        _get_client_ip(request),
+        bucket="scan",
+        max_attempts=_SCAN_RATE_LIMIT_MAX_ATTEMPTS,
+        window=_SCAN_RATE_LIMIT_WINDOW,
+    )
     text = payload.text or ""
     mfg_ocr, exp_ocr = parse_date_from_ocr(text)
 
     if not mfg_ocr and payload.mfg_date:
         mfg_ocr = payload.mfg_date
 
+    extracted_name = extract_product_name_from_ocr(text)
     shelf_days = 30
     if mfg_ocr and not exp_ocr:
-        shelf_days = estimate_shelf_life_from_text(text)
+        shelf_days = estimate_shelf_life_from_text(extracted_name or text)
         _, exp_ocr = calculate_expiry_from_mfg(mfg_ocr, shelf_days)
 
     return ExtractLabelResponse(
         mfg_date=mfg_ocr,
         expiry_date=exp_ocr,
-        product_name="Scanned Item",
+        product_name=extracted_name or "Scanned Item",
         category="General",
         estimated_shelf_life_days=shelf_days,
         raw_text=text
@@ -888,14 +984,20 @@ def _query_products(
         escaped_search = _escape_like_term(search.strip())
         s_term = f"%{escaped_search}%"
         query = query.filter(
-            (ProductItem.name.ilike(s_term)) |
-            (ProductItem.brand.ilike(s_term)) |
-            (ProductItem.barcode.ilike(s_term))
+            (ProductItem.name.ilike(s_term, escape="\\")) |
+            (ProductItem.brand.ilike(s_term, escape="\\")) |
+            (ProductItem.barcode.ilike(s_term, escape="\\"))
         )
 
     # Translate status filter into SQL using expiry_date string comparison.
     # Thresholds exactly match compute_product_status so live status never diverges.
     if status:
+        valid_statuses = {"expired", "expiring_soon", "fresh"}
+        if status not in valid_statuses:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid status '{status}'. Allowed values: expired, expiring_soon, fresh.",
+            )
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         expiring_soon_cutoff = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%d")
         if status == "expired":
@@ -1073,9 +1175,19 @@ def update_product(
     _REQUIRED_FIELDS = {"name", "expiry_date"}
 
     data_dict = prod_data.model_dump(exclude_unset=True)
+    next_mfg = data_dict.get("mfg_date", p.mfg_date) if "mfg_date" in data_dict else p.mfg_date
+    next_exp = data_dict.get("expiry_date") or p.expiry_date
+    if next_mfg and next_exp and next_mfg > next_exp:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="mfg_date cannot be later than expiry_date",
+        )
+
     for field, val in data_dict.items():
         if val is None and field in _REQUIRED_FIELDS:
             continue  # Don't clear required fields
+        if field == "category" and val:
+            val = val.title()
         setattr(p, field, val)
 
     # Re-calculate status and keep in sync with DB if expiry_date changed
@@ -1117,7 +1229,27 @@ def _validate_image_format(content_type: str, filename: str) -> bool:
     return False
 
 
-def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> ImageScanResponse:
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> Optional[bytes]:
+    """Read an UploadFile in chunks, aborting before exceeding max_bytes to prevent OOM."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 64 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _process_image_ocr(
+    image_bytes: bytes,
+    user_id: Optional[str] = None,
+    mime_type: str = "image/jpeg",
+) -> ImageScanResponse:
     """Core image OCR pipeline: text extraction, date parsing, and shelf life estimation."""
     if not image_bytes:
         return ImageScanResponse(success=False, error="Empty image file.")
@@ -1130,7 +1262,7 @@ def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> Ima
         )
 
     # Step 1: OCR — extract raw text from image
-    raw_text = extract_text_from_image(image_bytes)
+    raw_text = extract_text_from_image(image_bytes, mime_type=mime_type or "image/jpeg")
     if not raw_text:
         return ImageScanResponse(
             success=False,
@@ -1165,13 +1297,11 @@ def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> Ima
                 shelf_life_days = b_info["default_shelf_life_days"]
 
     if product_name and not shelf_life_days:
-        shelf_life_days = estimate_shelf_life_from_text(product_name)
-        from .shelflife_engine import CATEGORY_SHELF_LIFE
-        search_str = product_name.lower()
-        for key in CATEGORY_SHELF_LIFE:
-            if key in search_str:
-                category = key.title()
-                break
+        matched = match_category_shelf_life(product_name)
+        if matched is not None:
+            category, shelf_life_days = matched[0].title(), matched[1]
+        else:
+            shelf_life_days = estimate_shelf_life_from_text(product_name)
 
     if mfg_date and not exp_date and shelf_life_days:
         _, exp_date = calculate_expiry_from_mfg(mfg_date, shelf_life_days)
@@ -1202,14 +1332,21 @@ def _process_image_ocr(image_bytes: bytes, user_id: Optional[str] = None) -> Ima
 @app.post("/api/v1/scan", response_model=ImageScanResponse, tags=["Scanner V1"])
 @app.post("/products/scan-image", response_model=ImageScanResponse, tags=["Scanner V1"])
 async def scan_image_label(
+    request: Request,
     image: UploadFile = File(...),
     user_id: Optional[str] = Depends(get_optional_supabase_user),
 ):
     """
     Upload a product label image for OCR scanning (multipart/form-data).
-    Extracts text via Google Cloud Vision / Gemini Multimodal, detects MFG/EXP dates,
+    Extracts text via Gemini Multimodal Vision, detects MFG/EXP dates,
     and returns structured product information.
     """
+    _check_rate_limit(
+        _get_client_ip(request),
+        bucket="scan",
+        max_attempts=_SCAN_RATE_LIMIT_MAX_ATTEMPTS,
+        window=_SCAN_RATE_LIMIT_WINDOW,
+    )
     if not _validate_image_format(image.content_type or "", image.filename or ""):
         return ImageScanResponse(
             success=False,
@@ -1217,30 +1354,60 @@ async def scan_image_label(
                   f"Accepted: JPEG, PNG, WebP, BMP, GIF, TIFF, HEIC."
         )
 
-    image_bytes = await image.read()
-    return _process_image_ocr(image_bytes, user_id=user_id)
+    image_bytes = await _read_upload_bounded(image, MAX_IMAGE_SIZE_BYTES)
+    if image_bytes is None:
+        return ImageScanResponse(
+            success=False,
+            error=f"Image too large. Maximum size is {MAX_IMAGE_SIZE_BYTES / 1024 / 1024:.0f} MB."
+        )
+
+    mime_type = image.content_type if image.content_type in ACCEPTED_IMAGE_TYPES else "image/jpeg"
+    return _process_image_ocr(image_bytes, user_id=user_id, mime_type=mime_type)
 
 
 @app.post("/api/v1/scan-base64", response_model=ImageScanResponse, tags=["Scanner V1"])
 @app.post("/products/scan-image-base64", response_model=ImageScanResponse, tags=["Scanner V1"])
 def scan_image_label_base64(
     payload: ImageScanBase64Request,
+    request: Request,
     user_id: Optional[str] = Depends(get_optional_supabase_user),
 ):
     """
     Upload a product label image as base64 string (JSON body).
     Useful for direct camera canvas captures from React / Lovable frontend.
     """
+    _check_rate_limit(
+        _get_client_ip(request),
+        bucket="scan",
+        max_attempts=_SCAN_RATE_LIMIT_MAX_ATTEMPTS,
+        window=_SCAN_RATE_LIMIT_WINDOW,
+    )
     raw_b64 = payload.image_base64.strip()
+    mime_type = payload.mime_type or "image/jpeg"
     if "," in raw_b64:
-        raw_b64 = raw_b64.split(",", 1)[1]
+        header, raw_b64 = raw_b64.split(",", 1)
+        if header.startswith("data:") and ";" in header:
+            header_mime = header[5:].split(";", 1)[0].strip().lower()
+            if header_mime in ACCEPTED_IMAGE_TYPES:
+                mime_type = header_mime
 
+    max_b64_chars = ((MAX_IMAGE_SIZE_BYTES + 2) // 3) * 4 + 1024
+    if len(raw_b64) > max_b64_chars:
+        return ImageScanResponse(
+            success=False,
+            error=f"Image too large. Maximum size is {MAX_IMAGE_SIZE_BYTES / 1024 / 1024:.0f} MB."
+        )
+
+    raw_b64 = re.sub(r"\s+", "", raw_b64)
     try:
-        image_bytes = base64.b64decode(raw_b64)
+        image_bytes = base64.b64decode(raw_b64, validate=True)
     except Exception:
         return ImageScanResponse(success=False, error="Invalid base64 image data.")
 
-    return _process_image_ocr(image_bytes, user_id=user_id)
+    if mime_type not in ACCEPTED_IMAGE_TYPES:
+        mime_type = "image/jpeg"
+
+    return _process_image_ocr(image_bytes, user_id=user_id, mime_type=mime_type)
 
 
 # ==========================================

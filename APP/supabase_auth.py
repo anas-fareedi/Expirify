@@ -66,18 +66,24 @@ def _decode_supabase_jwt(token: str) -> dict:
     # 2. Fallback: Verify directly via Supabase Auth API
     from .supabase_client import get_supabase_admin_client
     supabase = get_supabase_admin_client()
+    api_configured = supabase is not None
     if supabase:
         try:
             user_response = supabase.auth.get_user(token)
             if user_response and user_response.user:
-                return {
-                    "sub": str(user_response.user.id),
-                    "email": getattr(user_response.user, "email", None),
+                user_obj = user_response.user
+                payload = {
+                    "sub": str(user_obj.id),
+                    "email": getattr(user_obj, "email", None),
+                    "is_anonymous": getattr(user_obj, "is_anonymous", False) is True,
                 }
+                if hasattr(user_obj, "email_confirmed_at"):
+                    payload["email_confirmed_at"] = getattr(user_obj, "email_confirmed_at")
+                return payload
         except Exception as api_err:
             logger.debug(f"Supabase API token verification failed: {api_err}")
 
-    if not SUPABASE_JWT_SECRET:
+    if not SUPABASE_JWT_SECRET and not api_configured:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase JWT authentication is not configured on this server.",

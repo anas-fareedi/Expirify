@@ -20,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
 GEMINI_MODEL = GEMINI_MODELS[0]
-GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 # ==========================================
 # LOCAL SHELF-LIFE DATABASE (expanded fast lookup)
@@ -156,6 +155,44 @@ _LLM_CACHE_TTL = 86400       # 24 hours
 _BARCODE_CACHE_TTL = 86400   # 24 hours
 
 
+def _compile_category_pattern(key: str) -> re.Pattern:
+    """Compile a word-boundary regex for a category keyword, supporting simple English plurals."""
+    if key.endswith("y") and len(key) > 2 and key[-2] not in "aeiou":
+        return re.compile(rf"\b{re.escape(key[:-1])}(?:y|ies)\b")
+    return re.compile(rf"\b{re.escape(key)}(?:s|es)?\b")
+
+
+# Sort longest keys first so specific phrases ("oat milk", "ice cream", "dry fruit",
+# "salad dressing") match before generic substrings ("milk", "cream", "fruit", "salad").
+_CATEGORY_MATCHERS: list[Tuple[str, re.Pattern, int]] = [
+    (key, _compile_category_pattern(key), days)
+    for key, days in sorted(CATEGORY_SHELF_LIFE.items(), key=lambda kv: len(kv[0]), reverse=True)
+]
+
+
+def _prune_cache(cache: Dict[str, Tuple[Any, float]], ttl: int, now_ts: float) -> None:
+    """Evict expired entries first, then oldest 25% if still at capacity. Caller must hold _cache_lock."""
+    expired_keys = [k for k, (_, ts) in cache.items() if (now_ts - ts) >= ttl]
+    for k in expired_keys:
+        del cache[k]
+    if len(cache) >= _CACHE_MAX_ENTRIES:
+        evict_count = max(1, len(cache) // 4)
+        oldest = sorted(cache.items(), key=lambda kv: kv[1][1])[:evict_count]
+        for k, _ in oldest:
+            del cache[k]
+
+
+def match_category_shelf_life(product_name: str = "", category: str = "") -> Optional[Tuple[str, int]]:
+    """Match product name/category against CATEGORY_SHELF_LIFE using longest-first word boundaries."""
+    search_str = f"{product_name.strip()} {category.strip()}".lower().strip()
+    if not search_str:
+        return None
+    for key, pattern, days in _CATEGORY_MATCHERS:
+        if pattern.search(search_str):
+            return key, days
+    return None
+
+
 # ==========================================
 # GEMINI LLM SHELF LIFE LOOKUP
 # ==========================================
@@ -210,7 +247,7 @@ def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
                         "temperature": 0.1,
-                        "maxOutputTokens": 20,
+                        "maxOutputTokens": 128,
                     },
                 },
                 timeout=2.5,
@@ -228,8 +265,7 @@ def ask_gemini_shelf_life(product_name: str, category: str = "") -> Optional[int
                             days = int(match.group(1))
                             if 1 <= days <= 3650:  # Sanity check: 1 day to 10 years
                                 with _cache_lock:
-                                    if len(_llm_cache) >= _CACHE_MAX_ENTRIES:
-                                        _llm_cache.clear()
+                                    _prune_cache(_llm_cache, _LLM_CACHE_TTL, now_ts)
                                     _llm_cache[cache_key] = (days, now_ts)
                                 logger.info(f"Gemini ({model_name}) shelf life for '{product_name}': {days} days")
                                 return days
@@ -294,6 +330,7 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
         "fields": "product_name,product_name_en,generic_name,generic_name_en,brands,brand_owner,categories_tags,image_front_url,image_url,status"
     }
 
+    transient_error = False
     try:
         response = requests.get(
             url,
@@ -339,16 +376,20 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
                 }
 
                 with _cache_lock:
-                    if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
-                        _barcode_cache.clear()
+                    _prune_cache(_barcode_cache, _BARCODE_CACHE_TTL, now_ts)
                     _barcode_cache[clean_barcode] = (result, now_ts)
 
                 return result
+        elif response.status_code >= 500:
+            transient_error = True
     except requests.exceptions.Timeout:
+        transient_error = True
         logger.warning(f"Barcode lookup timed out for {clean_barcode}")
     except requests.exceptions.RequestException as e:
+        transient_error = True
         logger.warning(f"Barcode lookup network error for {clean_barcode}: {e}")
     except Exception as e:
+        transient_error = True
         logger.error(f"Unexpected barcode lookup error for {clean_barcode}: {e}")
 
     # Fallback response for unlisted barcodes — name is None so frontend does not overwrite user input
@@ -363,10 +404,11 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
         "source": "Default Expirify Fallback"
     }
 
-    with _cache_lock:
-        if len(_barcode_cache) >= _CACHE_MAX_ENTRIES:
-            _barcode_cache.clear()
-        _barcode_cache[clean_barcode] = (fallback_result, now_ts)
+    # Only cache definitive misses (not transient timeouts / network / 5xx failures)
+    if not transient_error:
+        with _cache_lock:
+            _prune_cache(_barcode_cache, _BARCODE_CACHE_TTL, now_ts)
+            _barcode_cache[clean_barcode] = (fallback_result, now_ts)
 
     return fallback_result
 
@@ -378,17 +420,16 @@ def lookup_barcode(barcode: str) -> Dict[str, Any]:
 def estimate_shelf_life_from_text(product_name: str = "", category: str = "") -> int:
     """
     Determine shelf life in days using a tiered approach:
-      1. Fast local category keyword database lookup (0ms)
+      1. Fast local category keyword database lookup (0ms, longest-first word-boundary match)
       2. Gemini LLM for specific product lookup
       3. Default 30 days fallback
     """
     clean_name = product_name.strip() if product_name else ""
 
     # Tier 1: Fast local category keyword match (instant, offline)
-    search_str = f"{clean_name} {category}".lower()
-    for key, days in CATEGORY_SHELF_LIFE.items():
-        if key in search_str:
-            return days
+    matched = match_category_shelf_life(clean_name, category)
+    if matched is not None:
+        return matched[1]
 
     # Tier 2: LLM lookup via Gemini if product name is specific and not matched locally
     if clean_name:
@@ -475,12 +516,12 @@ def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
         return None, None
 
     text = raw_text.strip()
-    mfg_date = None
-    exp_date = None
+    mfg_date: Optional[str] = None
+    exp_date: Optional[str] = None
 
-    # Search EXP / BEST BEFORE keyword lines (exclude B.NO / batch numbers)
+    # Search EXP / BEST BEFORE keyword lines (allow optional newline before date, exclude B.NO / batch numbers)
     exp_match = re.search(
-        r'(?:EXPIRY|EXPIRES|EXPIRE|EXP|BEST BEFORE|USE BY|USE BEFORE|BB|B/B)[\s:]*([^\n\r,]+)',
+        r'(?:EXPIRY(?:\s*DATE)?|EXPIRES|EXPIRE|EXP|BEST\s*BEFORE|USE\s*BY|USE\s*BEFORE|BB|B/B)[\s:]*(?:\r?\n)?([^\n\r,]+)',
         text,
         re.IGNORECASE
     )
@@ -492,7 +533,7 @@ def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
 
     # Search MFG / PACKED keyword lines
     mfg_match = re.search(
-        r'(?:MFG|MANUFACTURED|PACKED|PKD|MDF|PROD)[\s:]*([^\n\r,]+)',
+        r'(?:MFG(?:\s*DATE)?|MANUFACTURED|PACKED|PKD|MDF|PROD)[\s:]*(?:\r?\n)?([^\n\r,]+)',
         text,
         re.IGNORECASE
     )
@@ -502,22 +543,40 @@ def parse_date_from_ocr(raw_text: str) -> Tuple[Optional[str], Optional[str]]:
         if sub_date:
             mfg_date = format_matched_date(sub_date.group(0), is_expiry=False)
 
-    # Fallback: Find any standalone dates if keywords missing
+    # Fallback: Find standalone dates if both or exp_date are missing
     if not exp_date and not mfg_date:
-        all_dates = _OCR_DATE_REGEX.findall(text)
-        if len(all_dates) >= 2:
-            mfg_date = format_matched_date(all_dates[0], is_expiry=False)
-            exp_date = format_matched_date(all_dates[1], is_expiry=True)
-        elif len(all_dates) == 1:
-            exp_date = format_matched_date(all_dates[0], is_expiry=True)
+        parsed_dates = [
+            d for raw in _OCR_DATE_REGEX.findall(text)
+            if (d := format_matched_date(raw, is_expiry=True)) is not None
+        ]
+        if len(parsed_dates) >= 2:
+            raw_matches = _OCR_DATE_REGEX.findall(text)
+            first_mfg = format_matched_date(raw_matches[0], is_expiry=False)
+            second_exp = format_matched_date(raw_matches[1], is_expiry=True)
+            if first_mfg and second_exp:
+                if first_mfg <= second_exp:
+                    mfg_date, exp_date = first_mfg, second_exp
+                else:
+                    mfg_date, exp_date = second_exp, first_mfg
+            else:
+                exp_date = parsed_dates[0]
+        elif len(parsed_dates) == 1:
+            exp_date = parsed_dates[0]
+    elif not exp_date and mfg_date:
+        for raw in _OCR_DATE_REGEX.findall(text):
+            cand = format_matched_date(raw, is_expiry=True)
+            if cand and cand != mfg_date and cand > mfg_date:
+                exp_date = cand
+                break
 
     return mfg_date, exp_date
 
 
-def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
+def format_matched_date(date_str: str, is_expiry: bool = False) -> Optional[str]:
     """
     Normalizes a date string to a validated YYYY-MM-DD calendar date.
     Handles numeric, month names, and Month-Year packaging formats with safe day clamping.
+    Returns None if the string cannot be parsed into a valid calendar date.
     """
     clean_str = date_str.strip().upper()
 
@@ -552,8 +611,8 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
                 year = numbers[0]
                 if year < 100:
                     year += 2000
-                day = calendar.monthrange(year, m_num)[1] if is_expiry else 1
                 try:
+                    day = calendar.monthrange(year, m_num)[1] if is_expiry else 1
                     return datetime(year, m_num, day).strftime("%Y-%m-%d")
                 except ValueError:
                     pass
@@ -568,14 +627,15 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
                 year, month, day = p1, p2, p3
             else:  # DD-MM-YYYY or MM-DD-YYYY
                 year = p3 if p3 > 100 else (2000 + p3)
-                if p2 <= 12 and p1 <= 31:
+                if 1 <= p2 <= 12 and 1 <= p1 <= 31:
                     month, day = p2, p1
-                elif p1 <= 12 and p2 <= 31:
+                elif 1 <= p1 <= 12 and 1 <= p2 <= 31:
                     month, day = p1, p2
                 else:
-                    month, day = min(p2, 12), min(p1, 28)
+                    return None
 
-            month = max(1, min(month, 12))
+            if not (1 <= month <= 12):
+                return None
             max_days = calendar.monthrange(year, month)[1]
             day = max(1, min(day, max_days))
             dt = datetime(year, month, day)
@@ -584,14 +644,15 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
         elif len(parts) == 2:
             # Month/Year: e.g. 09/2026 or 09/26
             p1, p2 = int(parts[0]), int(parts[1])
-            if p1 <= 12:
+            if 1 <= p1 <= 12:
                 month = p1
                 year = p2 if p2 > 100 else (2000 + p2)
-            else:
+            elif 1 <= p2 <= 12 and p1 > 1000:
                 month = p2
-                year = p1 if p1 > 100 else (2000 + p1)
+                year = p1
+            else:
+                return None
 
-            month = max(1, min(month, 12))
             day = calendar.monthrange(year, month)[1] if is_expiry else 1
             dt = datetime(year, month, day)
             return dt.strftime("%Y-%m-%d")
@@ -599,5 +660,5 @@ def format_matched_date(date_str: str, is_expiry: bool = False) -> str:
     except (ValueError, TypeError):
         pass
 
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return None
 

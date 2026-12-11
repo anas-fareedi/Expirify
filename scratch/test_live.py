@@ -13,8 +13,6 @@ keys = [
     'SUPABASE_URL',
     'SUPABASE_SERVICE_ROLE_KEY',
     'SUPABASE_JWT_SECRET',
-    'GOOGLE_VISION_API_KEY',
-    'GOOGLE_APPLICATION_CREDENTIALS'
 ]
 for k in keys:
     val = os.getenv(k)
@@ -52,12 +50,12 @@ try:
 except Exception as e:
     print(f"  Gemini API Error: {e}")
 
-print("\n=== 5. TESTING GOOGLE VISION OCR ===")
+print("\n=== 5. TESTING GEMINI MULTIMODAL OCR ===")
 try:
     from APP.vision_ocr import extract_text_from_image
     # 1x1 dummy PNG
     dummy_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-    res = extract_text_from_image(dummy_png)
-    print("  Vision OCR API: REACHABLE & AUTHENTICATED [OK]")
+    res = extract_text_from_image(dummy_png, mime_type="image/png")
+    print("  Gemini OCR API: REACHABLE & AUTHENTICATED [OK]")
 except Exception as e:
-    print(f"  Vision OCR API Error: {e}")
+    print(f"  Gemini OCR API Error: {e}")

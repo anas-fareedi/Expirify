@@ -12,12 +12,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from fastapi.testclient import TestClient
 from APP.main import app
 
-# Use context manager to trigger lifespan startup (creates tables)
-client = TestClient(app, raise_server_exceptions=True)
-client.__enter__()
-
 
 def run_tests():
+    # Use context manager to trigger lifespan startup (creates tables)
+    with TestClient(app, raise_server_exceptions=True) as client:
+        _run_test_suite(client)
+
+
+def _run_test_suite(client: TestClient):
     print("=== 1. Testing Health & Root Endpoints ===")
     r_root = client.get("/")
     assert r_root.status_code == 200, f"Root failed: {r_root.text}"

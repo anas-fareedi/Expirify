@@ -6,3 +6,11 @@ scratch/
 cover_image.png
 migrations/
 *.log
+.env
+.env.*
+expirify-*.json
+*-serviceaccount.json
+*-service-account.json
+Expirify_ui/.env
+Expirify_ui/.env.*
+Expirify_ui/node_modules/

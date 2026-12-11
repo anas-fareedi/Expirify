@@ -87,3 +87,29 @@ def test_supabase_jwt_auth_protected_endpoints(client):
         r_valid_no_db = client.get("/api/v1/notifications", headers={"Authorization": f"Bearer {valid_token}"})
         # Passes auth, but reaches service check
         assert r_valid_no_db.status_code == 503
+
+
+def test_gemini_only_ocr_without_vision_api(monkeypatch):
+    from unittest.mock import MagicMock
+    from APP.vision_ocr import extract_text_from_image
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    called_urls = []
+
+    def mock_post(url, headers=None, json=None, timeout=None):
+        called_urls.append((url, json["contents"][0]["parts"][1]["inline_data"]["mime_type"]))
+        if "gemini-2.5-flash" in url:
+            resp = MagicMock(status_code=404, text="not found")
+            return resp
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "AMUL MILK\nEXP: 10/10/2026"}]}}]
+        }
+        return resp
+
+    monkeypatch.setattr("APP.vision_ocr.requests.post", mock_post)
+    text = extract_text_from_image(b"fake-jpg-bytes", mime_type="image/jpg")
+    assert text == "AMUL MILK\nEXP: 10/10/2026"
+    assert all("vision.googleapis.com" not in u for u, _ in called_urls)
+    assert called_urls[0][1] == "image/jpeg"
+    assert len(called_urls) == 2

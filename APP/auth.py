@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .database import get_db
@@ -22,11 +23,11 @@ logger = logging.getLogger(__name__)
 # SECRET_KEY: uses configured environment variable, with a generated fallback if unset
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
-    import secrets
     SECRET_KEY = secrets.token_hex(32)
-    logger.warning(
+    _log = logger.error if (os.getenv("RENDER") or os.getenv("VERCEL")) else logger.warning
+    _log(
         "SECRET_KEY environment variable is not set. Generated temporary runtime key. "
-        "Set SECRET_KEY in production for persistent JWT tokens."
+        "Set SECRET_KEY in production for persistent JWT tokens across workers and restarts."
     )
 
 ALGORITHM = "HS256"
@@ -54,6 +55,68 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def _decode_local_user(token: str, db: Session) -> Optional[User]:
+    """Attempt to authenticate a local Expirify JWT and return the matching User."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        sub = payload.get("sub")
+        if sub is not None:
+            user_id = int(sub)
+            return db.query(User).filter(User.id == user_id).first()
+    except (JWTError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _is_verified_supabase_identity(sp_payload: dict) -> bool:
+    """Reject anonymous or explicitly unverified Supabase email identities before linking accounts."""
+    if sp_payload.get("is_anonymous") is True:
+        return False
+    if sp_payload.get("email_verified") is False:
+        return False
+    user_meta = sp_payload.get("user_metadata")
+    if isinstance(user_meta, dict) and user_meta.get("email_verified") is False:
+        return False
+    if "email_confirmed_at" in sp_payload and not sp_payload["email_confirmed_at"]:
+        return False
+    return True
+
+
+def _resolve_supabase_user(token: str, db: Session, auto_provision: bool) -> Optional[User]:
+    """Authenticate a Supabase JWT and optionally auto-provision a matching local User."""
+    try:
+        from .supabase_auth import _decode_supabase_jwt
+        sp_payload = _decode_supabase_jwt(token)
+        sp_sub = sp_payload.get("sub")
+        sp_email = sp_payload.get("email")
+        if not sp_sub or not sp_email or not _is_verified_supabase_identity(sp_payload):
+            return None
+
+        clean_email = sp_email.strip().lower()
+        user = db.query(User).filter(User.email == clean_email).first()
+        if user or not auto_provision:
+            return user
+
+        try:
+            user = User(
+                name=clean_email.split("@")[0],
+                email=clean_email,
+                password_hash=hash_password(secrets.token_hex(32)),
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            return user
+        except IntegrityError:
+            db.rollback()
+            return db.query(User).filter(User.email == clean_email).first()
+    except HTTPException:
+        return None
+    except Exception as exc:
+        logger.debug(f"Supabase JWT user resolution failed: {exc}")
+        return None
+
+
 def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
     if not token:
         raise HTTPException(
@@ -61,40 +124,10 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
             detail="Authentication credentials were not provided",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    # 1. Try local Expirify JWT decoding
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        sub = payload.get("sub")
-        if sub is not None:
-            user_id = int(sub)
-            user = db.query(User).filter(User.id == user_id).first()
-            if user is not None:
-                return user
-    except Exception:
-        pass
 
-    # 2. Try Supabase JWT decoding
-    try:
-        from .supabase_auth import _decode_supabase_jwt
-        sp_payload = _decode_supabase_jwt(token)
-        sp_sub = sp_payload.get("sub")
-        sp_email = sp_payload.get("email")
-        if sp_sub and sp_email:
-            # Require a real email claim — never auto-create accounts with guessed addresses
-            sp_email = sp_email.strip().lower()
-            user = db.query(User).filter(User.email == sp_email).first()
-            if not user:
-                user = User(
-                    name=sp_email.split("@")[0],
-                    email=sp_email,
-                    password_hash=hash_password(secrets.token_hex(32)),
-                )
-                db.add(user)
-                db.commit()
-                db.refresh(user)
-            return user
-    except Exception:
-        pass
+    user = _decode_local_user(token, db) or _resolve_supabase_user(token, db, auto_provision=True)
+    if user is not None:
+        return user
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -106,27 +139,4 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
 def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
     if not token:
         return None
-    # 1. Try local Expirify JWT
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        sub = payload.get("sub")
-        if sub is not None:
-            user_id = int(sub)
-            user = db.query(User).filter(User.id == user_id).first()
-            if user is not None:
-                return user
-    except Exception:
-        pass
-
-    # 2. Try Supabase JWT
-    try:
-        from .supabase_auth import _decode_supabase_jwt
-        sp_payload = _decode_supabase_jwt(token)
-        sp_sub = sp_payload.get("sub")
-        sp_email = sp_payload.get("email")
-        if sp_sub and sp_email:
-            return db.query(User).filter(User.email == sp_email.strip().lower()).first()
-    except Exception:
-        pass
-
-    return None
+    return _decode_local_user(token, db) or _resolve_supabase_user(token, db, auto_provision=False)

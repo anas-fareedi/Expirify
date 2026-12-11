@@ -205,6 +205,13 @@ class ProductCreate(BaseModel):
             return clean if clean else None
         return None
 
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not re.match(r"^https?://", v, re.IGNORECASE):
+            raise ValueError("image_url must use http:// or https://")
+        return v
+
     @field_validator("expiry_date")
     @classmethod
     def validate_expiry_date(cls, v: str) -> str:
@@ -271,6 +278,13 @@ class ProductUpdate(BaseModel):
             clean = v.strip()
             return clean if clean else None
         return None
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not re.match(r"^https?://", v, re.IGNORECASE):
+            raise ValueError("image_url must use http:// or https://")
+        return v
 
     @field_validator("expiry_date")
     @classmethod
@@ -403,6 +417,22 @@ class ExtractLabelRequest(BaseModel):
     text: Optional[str] = Field(None, max_length=5000, json_schema_extra={"example": "MFG: 01/09/2026 EXP: 10/09/2026 BATCH 442A"})
     mfg_date: Optional[str] = None
 
+    @field_validator("mfg_date")
+    @classmethod
+    def validate_mfg_date(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            v = v.strip()
+            if not v:
+                return None
+            if not _DATE_PATTERN.match(v):
+                raise ValueError("mfg_date must be in YYYY-MM-DD format")
+            try:
+                datetime.strptime(v, "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("mfg_date is not a valid calendar date")
+            return v
+        return None
+
 
 class ExtractLabelResponse(BaseModel):
     mfg_date: Optional[str] = None
@@ -433,7 +463,7 @@ class ImageScanResponse(BaseModel):
 
 class ImageScanBase64Request(BaseModel):
     """Payload for uploading a base64 encoded image (e.g. from camera canvas or data URL)."""
-    image_base64: str = Field(..., description="Base64 encoded image string, with or without data URL prefix")
+    image_base64: str = Field(..., max_length=15_000_000, description="Base64 encoded image string, with or without data URL prefix")
     mime_type: Optional[str] = Field("image/jpeg", description="MIME type of the image if known")
 
 

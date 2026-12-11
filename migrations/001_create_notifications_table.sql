@@ -38,10 +38,11 @@ CREATE POLICY "Users can update own notifications"
     USING (auth.uid() = user_id)
     WITH CHECK (auth.uid() = user_id);
 
--- RLS Policy: Service role can insert notifications (bypasses RLS anyway,
--- but this is here for completeness if you ever use a non-service-role approach)
+-- RLS Policy: Only service role can insert notifications (bypasses RLS anyway;
+-- scoped TO service_role so anon/authenticated roles can never forge records)
 CREATE POLICY "Service role can insert notifications"
     ON public.notifications FOR INSERT
+    TO service_role
     WITH CHECK (true);
 
 -- Grant permissions to authenticated users

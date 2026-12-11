@@ -503,9 +503,9 @@ async function joinGroup(inviteCode) {
 Upload a product label photo for automatic text extraction, date parsing, and product identification.
 
 ### A. Scan Label Image
-- **Endpoint**: `POST /api/v1/scan`
+- **Endpoint**: `POST /api/v1/scan` (alias: `POST /products/scan-image`)
 - **Headers**: `Content-Type: multipart/form-data`, `Authorization: Bearer <supabase_jwt>` *(optional)*
-- **Body**: `image` — file upload (JPEG, PNG, WebP, BMP, GIF, TIFF; max 10 MB)
+- **Body**: `image` — file upload (JPEG, PNG, WebP, BMP, GIF, TIFF, HEIC/HEIF; max 10 MB)
 - **Response (200 OK)**:
 ```json
 {
@@ -524,8 +524,8 @@ Upload a product label photo for automatic text extraction, date parsing, and pr
 | Level | Meaning |
 |:------|:--------|
 | `high` | Both MFG and EXP dates found |
-| `medium` | Only one date found (MFG or EXP) |
-| `low` | No dates found, only text/product name |
+| `medium` | Only one date (MFG or EXP) or a barcode found |
+| `low` | No dates or barcode found, only text/product name |
 
 **Error Response:**
 ```json

@@ -96,6 +96,20 @@ def run_daily_expiry_check():
     )
 
 
+def _fetch_all_rows(build_query, page_size: int = 1000) -> List[Dict[str, Any]]:
+    """Paginate through Supabase PostgREST queries so >1,000 rows are never truncated."""
+    rows: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        resp = build_query().range(offset, offset + page_size - 1).execute()
+        batch = resp.data or []
+        rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return rows
+
+
 def _check_window(
     supabase, window: Dict[str, Any], target_date_str: str
 ) -> List[Dict[str, Any]]:
@@ -104,15 +118,13 @@ def _check_window(
     to find all users who need to be notified, and build notification records.
     """
     # Step 1: Find items expiring on this date (not soft-deleted)
-    items_response = (
-        supabase.table("items")
+    items = _fetch_all_rows(
+        lambda: supabase.table("items")
         .select("id, name, expiry_date, list_id")
         .eq("expiry_date", target_date_str)
         .is_("deleted_at", "null")
-        .execute()
     )
 
-    items = items_response.data
     if not items:
         return []
 
@@ -128,15 +140,14 @@ def _check_window(
         .in_("id", list_ids)
         .execute()
     )
-    list_name_map = {lst["id"]: lst["name"] for lst in lists_response.data}
-    list_owner_map = {lst["id"]: lst["owner_id"] for lst in lists_response.data if lst.get("owner_id")}
+    list_name_map = {lst["id"]: lst["name"] for lst in (lists_response.data or [])}
+    list_owner_map = {lst["id"]: lst["owner_id"] for lst in (lists_response.data or []) if lst.get("owner_id")}
 
     # Step 4: Fetch all members of these lists
-    members_response = (
-        supabase.table("list_members")
+    members_data = _fetch_all_rows(
+        lambda: supabase.table("list_members")
         .select("list_id, user_id")
         .in_("list_id", list_ids)
-        .execute()
     )
 
     # Build list_id -> [user_ids] mapping (ensure both owner and members receive alerts)
@@ -144,7 +155,7 @@ def _check_window(
     for lid, owner_id in list_owner_map.items():
         list_members_map[lid] = [owner_id]
 
-    for member in members_response.data:
+    for member in members_data:
         lid = member["list_id"]
         uid = member["user_id"]
         if lid not in list_members_map:
@@ -154,6 +165,9 @@ def _check_window(
 
     # Step 5: Check for existing notifications today to avoid duplicates
     existing = _get_existing_notifications_today(supabase, target_date_str)
+    if existing is None:
+        logger.warning("Skipping window %s because existing-notification check failed.", window["title_template"])
+        return []
 
     # Step 6: Build notification records
     notifications = []
@@ -192,25 +206,24 @@ def _check_window(
     return notifications
 
 
-def _get_existing_notifications_today(supabase, target_date_str: str) -> set:
+def _get_existing_notifications_today(supabase, target_date_str: str) -> set | None:
     """
     Check for notifications already created today to avoid duplicates.
-    Returns a set of dedup keys: "user_id|item_id|window_days".
+    Returns a set of dedup keys: "user_id|item_id|window_days", or None on failure.
     """
     try:
         today_start = datetime.now(timezone.utc).replace(
             hour=0, minute=0, second=0, microsecond=0
         ).isoformat()
 
-        response = (
-            supabase.table("notifications")
+        rows = _fetch_all_rows(
+            lambda: supabase.table("notifications")
             .select("user_id, item_id, title")
             .gte("created_at", today_start)
-            .execute()
         )
 
         existing_keys = set()
-        for notif in response.data:
+        for notif in rows:
             # Reconstruct a rough dedup key from existing data
             uid = notif.get("user_id", "")
             iid = notif.get("item_id", "")
@@ -226,7 +239,7 @@ def _get_existing_notifications_today(supabase, target_date_str: str) -> set:
 
     except Exception as e:
         logger.warning(f"Could not check existing notifications: {e}")
-        return set()
+        return None
 
 
 def _batch_insert_notifications(supabase, notifications: List[Dict[str, Any]]):
