@@ -590,18 +590,26 @@ def join_group(join_data: GroupJoin, request: Request, current_user: User = Depe
         GroupMember.user_id == current_user.id
     ).first()
 
-    if not existing:
-        try:
-            membership = GroupMember(
-                group_id=group.id,
-                user_id=current_user.id,
-                role="member"
-            )
-            db.add(membership)
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            # Already a member (handled by unique constraint)
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You are already a member of this list."
+        )
+
+    try:
+        membership = GroupMember(
+            group_id=group.id,
+            user_id=current_user.id,
+            role="member"
+        )
+        db.add(membership)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You are already a member of this list."
+        )
 
     member_count = db.query(func.count(GroupMember.id)).filter(GroupMember.group_id == group.id).scalar()
 

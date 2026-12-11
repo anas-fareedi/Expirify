@@ -24,10 +24,20 @@ def test_group_lifecycle(client):
     invite_code = grp_data["invite_code"]
     group_id = grp_data["id"]
 
+    # The creator is already a member of the new group.
+    r_owner_rejoin = client.post("/lists/join", json={"join_code": invite_code}, headers=headers1)
+    assert r_owner_rejoin.status_code == 409
+    assert r_owner_rejoin.json()["detail"] == "You are already a member of this list."
+
     # Join Group with invite code
     r_join = client.post("/groups/join", json={"invite_code": invite_code}, headers=headers2)
     assert r_join.status_code == 200
     assert r_join.json()["id"] == group_id
+
+    # Existing members are warned when they try to join again.
+    r_member_rejoin = client.post("/groups/join", json={"invite_code": invite_code}, headers=headers2)
+    assert r_member_rejoin.status_code == 409
+    assert r_member_rejoin.json()["detail"] == "You are already a member of this list."
 
     # Get Single Group Details
     r_single = client.get(f"/groups/{group_id}", headers=headers2)
